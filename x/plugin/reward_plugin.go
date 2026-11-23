@@ -25,6 +25,7 @@ import (
 	"sync"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/common/hawkingaudit"
 	"github.com/PlatONnetwork/PlatON-Go/common/hexutil"
 	"github.com/PlatONnetwork/PlatON-Go/common/sort"
 	"github.com/PlatONnetwork/PlatON-Go/common/vm"
@@ -262,11 +263,13 @@ func (rmp *RewardMgrPlugin) HandleDelegatePerReward(blockHash common.Hash, block
 			// amount is not paid again next epoch.
 			log.Debug("handleDelegatePerReward return delegateReward", "epoch", currentEpoch, "reward", verifier.CurrentEpochDelegateReward, "add", verifier.BenefitAddress)
 			if err := rmp.ReturnDelegateReward(verifier.BenefitAddress, verifier.CurrentEpochDelegateReward, state); err != nil {
+				auditCandidateReward(state, verifier, "epoch_benefit_payout", hawkingaudit.PayBenefit, false, false)
 				log.Error("HandleDelegatePerReward ReturnDelegateReward fail", "err", err, "blockNumber", blockNumber)
 				// Keep producing the block, as before Hawking. StakingPlugin.BeginBlock
 				// of the next epoch drops the unpaid amount.
 				continue
 			}
+			auditCandidateReward(state, verifier, "epoch_benefit_payout", hawkingaudit.PayBenefit, true, hawking)
 			if !hawking {
 				// StakingPlugin.BeginBlock of the next epoch clears it.
 				continue
@@ -280,6 +283,7 @@ func (rmp *RewardMgrPlugin) HandleDelegatePerReward(blockHash common.Hash, block
 					"nodeId", verifier.NodeId.TerminalString(), "err", err, "CurrentEpochDelegateReward", verifier.CurrentEpochDelegateReward, "delegateTotal", verifier.DelegateTotal)
 				return err
 			}
+			auditCandidateReward(state, verifier, "epoch_delegator_allocation", hawkingaudit.AllocateToDelegators, false, true)
 			log.Debug("handleDelegatePerReward add newDelegateRewardPer", "blockNum", blockNumber, "node_id", verifier.NodeId.TerminalString(), "stakingNum", verifier.StakingBlockNum,
 				"cu_epoch_delegate_reward", verifier.CurrentEpochDelegateReward, "total_delegate", verifier.DelegateTotal,
 				"epoch", currentEpoch)
@@ -289,6 +293,24 @@ func (rmp *RewardMgrPlugin) HandleDelegatePerReward(blockHash common.Hash, block
 		}
 	}
 	return nil
+}
+
+func auditCandidateReward(state xcom.StateDB, candidate *staking.Candidate, operation string, action hawkingaudit.RewardAction, paid, clears bool) {
+	if !hawkingaudit.Enabled(state) || candidate.CurrentEpochDelegateReward.Sign() <= 0 {
+		return
+	}
+	node, err := xutil.NodeId2Addr(candidate.NodeId)
+	if err != nil {
+		return
+	}
+	update := hawkingaudit.RewardUpdate{
+		Node: node, StakingBlock: candidate.StakingBlockNum, Benefit: candidate.BenefitAddress,
+		Action: action, Operation: operation, Amount: candidate.CurrentEpochDelegateReward, Paid: paid, Clears: clears,
+	}
+	if action == hawkingaudit.PayBenefit && !paid {
+		update.Available = state.GetBalance(vm.DelegateRewardPoolAddr).String()
+	}
+	hawkingaudit.RecordReward(state, update)
 }
 
 // hawkingDelegateSettlement reports whether the zero-delegate settlement fix is active.

@@ -761,6 +761,17 @@ func (s *snapshotDB) Snapshot(hash common.Hash) int {
 	return block.Snapshot()
 }
 
+// AccountingAuditMark returns the number of journalled snapshot writes in
+// this block. It does not allocate a revision or modify the snapshot.
+func (s *snapshotDB) AccountingAuditMark(hash common.Hash) int {
+	s.unCommit.RLock()
+	defer s.unCommit.RUnlock()
+	if block := s.unCommit.blocks[hash]; block != nil {
+		return len(block.journal)
+	}
+	return 0
+}
+
 // Put sets the value for the given key. It overwrites any previous value
 // for that key; a DB is not a multi-map.
 func (s *snapshotDB) Put(hash common.Hash, key, value []byte) error {

@@ -33,6 +33,7 @@ func (p *ParallelStateProcessor) Process(block *types.Block, statedb *state.Stat
 	if err := header.ValidateWithdrawals(block.Withdrawals()); err != nil {
 		return nil, nil, 0, err
 	}
+	statedb.StartAccountingAudit(block.NumberU64())
 	var (
 		receipts types.Receipts
 		usedGas  = new(uint64)

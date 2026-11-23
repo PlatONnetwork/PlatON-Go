@@ -51,6 +51,8 @@ type Contract struct {
 	caller        ContractRef
 	self          ContractRef
 
+	callValueAudit *constructorValueAudit
+
 	jumpdests map[common.Hash]bitvec // Aggregated result of JUMPDEST analysis.
 	analysis  bitvec                 // Locally cached result of JUMPDEST analysis
 
@@ -156,6 +158,7 @@ func (c *Contract) AsDelegate() *Contract {
 	parent := c.caller.(*Contract)
 	c.CallerAddress = parent.CallerAddress
 	c.value = parent.value
+	c.callValueAudit = parent.callValueAudit
 
 	return c
 }

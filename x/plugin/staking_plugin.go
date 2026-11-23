@@ -28,6 +28,7 @@ import (
 	"sync"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/common/hawkingaudit"
 	"github.com/PlatONnetwork/PlatON-Go/common/hexutil"
 	"github.com/PlatONnetwork/PlatON-Go/common/math"
 	"github.com/PlatONnetwork/PlatON-Go/common/sort"
@@ -175,6 +176,11 @@ func (sk *StakingPlugin) BeginBlock(blockHash common.Hash, header *types.Header,
 				changed = true
 			}
 			if canOld.CurrentEpochDelegateReward.Cmp(common.Big0) > 0 {
+				hawkingaudit.RecordReward(state, hawkingaudit.RewardUpdate{
+					Node: v.NodeAddress, StakingBlock: v.StakingBlockNum,
+					Action: hawkingaudit.DiscardReward, Operation: "epoch_reward_reset",
+					Amount: canOld.CurrentEpochDelegateReward, Clears: true,
+				})
 				canOld.CleanCurrentEpochDelegateReward()
 				changed = true
 			}
@@ -672,6 +678,7 @@ func (sk *StakingPlugin) WithdrewStaking(state xcom.StateDB, blockHash common.Ha
 				"blockNumber", blockNumber.Uint64(), "blockHash", blockHash.Hex(), "nodeId", can.NodeId.String(), "err", err)
 			return err
 		}
+		auditCandidateReward(state, can, "unstake_candidate_removed", hawkingaudit.DiscardReward, false, true)
 	}
 
 	// sub the account staking Reference Count
@@ -899,6 +906,7 @@ func (sk *StakingPlugin) handleUnStake(state xcom.StateDB, blockNumber uint64, b
 			"nodeId", can.NodeId.String(), "err", err)
 		return err
 	}
+	auditCandidateReward(state, can, "unstake_candidate_removed", hawkingaudit.DiscardReward, false, true)
 
 	return nil
 }
@@ -1260,6 +1268,7 @@ func (sk *StakingPlugin) WithdrewDelegation(state xcom.StateDB, blockHash common
 			if can.Shares.Cmp(realSub) > 0 {
 				can.SubShares(realSub)
 			} else {
+				auditStakingShares(state, can, canAddr, delAddr, "withdraw_delegation", realSub)
 				log.Error("Failed to WithdrewDelegation on stakingPlugin: the candidate shares is no enough", "blockNumber",
 					blockNumber, "blockHash", blockHash.Hex(), "delAddr", delAddr, "nodeId", nodeId.String(), "stakingBlockNum",
 					stakingBlockNum, "can shares", can.Shares, "real withdrew delegate amount", realSub)
@@ -2476,6 +2485,7 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 			if can.Shares.Cmp(slashItem.Amount) >= 0 {
 				can.SubShares(slashItem.Amount)
 			} else {
+				auditStakingShares(state, can, canAddr, can.StakingAddress, "slash_staking", slashItem.Amount)
 				log.Error("Failed to SlashCandidates: the candidate shares is no enough", "slashType", slashItem.SlashType,
 					"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(), "candidate shares",
 					can.Shares, "slash amount", slashItem.Amount)
@@ -2492,7 +2502,9 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 		"needRemove", needRemove, "needReturnHes", needReturnHes, "current can.Status", can.Status, "need to superpose status", changeStatus)
 
 	if needRemove {
-		if err := sk.rewardMgr.ReturnDelegateReward(can.BenefitAddress, can.CurrentEpochDelegateReward, state); err != nil {
+		err := sk.rewardMgr.ReturnDelegateReward(can.BenefitAddress, can.CurrentEpochDelegateReward, state)
+		auditCandidateReward(state, can, "slashing_benefit_payout", hawkingaudit.PayBenefit, err == nil, true)
+		if err != nil {
 			log.Error("Call SlashCandidates:return delegateReward", "err", err)
 		}
 		can.CleanCurrentEpochDelegateReward()
@@ -2575,6 +2587,16 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 		}
 	}
 	return needRemove, nil
+}
+
+func auditStakingShares(state xcom.StateDB, candidate *staking.Candidate, node common.NodeAddress, account common.Address, operation string, amount *big.Int) {
+	if hawkingaudit.Enabled(state) {
+		hawkingaudit.Record(state, hawkingaudit.Event{
+			Kind: "staking_share_check_after_accounting_writes", Operation: operation,
+			Account: account.Hex(), Contract: vm.StakingContractAddr.Hex(), NodeAddress: node.Hex(),
+			StakingBlock: candidate.StakingBlockNum, Amount: amount.String(), Available: candidate.Shares.String(),
+		})
+	}
 }
 
 func (sk *StakingPlugin) removeFromVerifiers(blockNumber uint64, blockHash common.Hash, slashNodeIdMap map[enode.IDv0]struct{}) error {

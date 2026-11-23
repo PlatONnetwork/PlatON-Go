@@ -8,6 +8,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/common/hawkingaudit"
 	imath "github.com/PlatONnetwork/PlatON-Go/common/math"
 	"github.com/PlatONnetwork/PlatON-Go/core/types"
 	"github.com/PlatONnetwork/PlatON-Go/rlp"
@@ -986,6 +987,7 @@ func CallValue(proc *exec.Process, dst uint32) uint32 {
 	if nil != err {
 		panic(err)
 	}
+	ctx.evm.auditConstructorValue(ctx.contract)
 	return uint32(len(value))
 }
 
@@ -1545,6 +1547,7 @@ func DestroyContract(proc *exec.Process, addrPtr uint32) int32 {
 	checkGas(ctx, gas)
 
 	balance := ctx.evm.StateDB.GetBalance(contractAddr)
+	ctx.evm.auditReadOnlyTransfer("wasm_destroy", contractAddr, addr, balance)
 
 	ctx.evm.StateDB.AddBalance(addr, balance)
 
@@ -1660,6 +1663,8 @@ func MigrateInnerContract(proc *exec.Process, newAddr, val, valLen, callCost, ca
 	ctx.evm.Context.Transfer(ctx.evm.StateDB, oldContract, newContract, oldBalance)
 	// transfer balance from sender to new contract
 	ctx.evm.Context.Transfer(ctx.evm.StateDB, sender, newContract, bValue)
+	ctx.evm.auditReadOnlyTransfer("wasm_migrate_balance", oldContract, newContract, oldBalance)
+	ctx.evm.auditReadOnlyTransfer("wasm_migrate_value", sender, newContract, bValue)
 
 	// migrate stateObject storage from old contract to new contract
 	ctx.evm.StateDB.MigrateStorage(oldContract, newContract)
@@ -2305,6 +2310,14 @@ func CreateContract(proc *exec.Process, newAddr, val, valLen, callCost, callCost
 
 	// transfer value to new account
 	ctx.evm.Context.Transfer(ctx.evm.StateDB, sender, newContract, bigValue)
+	if sender != oldContract && bigValue.Sign() > 0 && hawkingaudit.Enabled(ctx.evm.StateDB) {
+		hawkingaudit.Record(ctx.evm.StateDB, hawkingaudit.Event{
+			Kind: "wasm_deploy_wrong_payer", Operation: "wasm_deploy", ReadOnly: ctx.evm.auditReadOnly,
+			From: sender.Hex(), To: newContract.Hex(), ExpectedPayer: oldContract.Hex(), Amount: bigValue.String(),
+		})
+	} else {
+		ctx.evm.auditReadOnlyTransfer("wasm_deploy", sender, newContract, bigValue)
+	}
 
 	// init new contract context. CALLVALUE is the value of this create.
 	// Pre-Hawking kept the historical (wrong) reading of the payer's remaining
@@ -2314,6 +2327,9 @@ func CreateContract(proc *exec.Process, newAddr, val, valLen, callCost, callCost
 		callValue = ctx.evm.StateDB.GetBalance(sender)
 	}
 	contract := NewContract(AccountRef(sender), AccountRef(newContract), callValue, gas)
+	if hawkingaudit.Enabled(ctx.evm.StateDB) && callValue.Cmp(bigValue) != 0 {
+		contract.callValueAudit = &constructorValueAudit{expected: bigValue}
+	}
 	contract.SetCallCode(&newContract, crypto.Keccak256Hash(input), input)
 	contract.DeployContract = true
 

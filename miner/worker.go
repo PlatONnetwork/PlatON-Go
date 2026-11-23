@@ -1034,6 +1034,7 @@ func (w *worker) commitWork(interrupt *int32, noempty bool, timestamp int64, com
 	if err != nil {
 		return err
 	}
+	work.state.StartAccountingAudit(work.header.Number.Uint64())
 	if err := core.GetReactorInstance().NewBlock(work.header, work.state, common.ZeroHash); err != nil {
 		log.Error("Failed to GetReactorInstance BeginBlocker on worker", "blockNumber", work.header.Number, "err", err)
 		return err

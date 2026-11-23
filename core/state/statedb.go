@@ -105,6 +105,8 @@ type StateDB struct {
 	validRevisions []revision
 	nextRevisionId int
 
+	accountingAudit *accountingAudit
+
 	lock sync.Mutex
 
 	// Prevent concurrent access to parent StateDB and reference function
@@ -243,6 +245,7 @@ func (s *StateDB) Reset(root common.Hash) error {
 	s.logs = make(map[common.Hash][]*types.Log)
 	s.logSize = 0
 	s.preimages = make(map[common.Hash][]byte)
+	s.accountingAudit = nil
 	s.clearJournalAndRefund()
 
 	if s.snaps != nil {
@@ -483,6 +486,7 @@ func (s *StateDB) AddBalance(addr common.Address, amount *big.Int) {
 func (s *StateDB) SubBalance(addr common.Address, amount *big.Int) {
 	stateObject := s.GetOrNewStateObject(addr)
 	if stateObject != nil {
+		s.auditSystemDebit(addr, amount, stateObject.Balance())
 		stateObject.SubBalance(amount)
 	}
 }
@@ -999,6 +1003,12 @@ func (s *StateDB) Copy() *StateDB {
 		journal:              newJournal(),
 		clearReferenceFunc:   make([]func(), 0),
 		originRoot:           s.originRoot,
+	}
+
+	if audit := s.accountingAudit; audit != nil {
+		state.StartAccountingAudit(audit.number)
+		state.accountingAudit.phase = audit.phase
+		state.accountingAudit.observations = append(state.accountingAudit.observations, audit.observations...)
 	}
 
 	// Copy the dirty states, logs, and preimages
