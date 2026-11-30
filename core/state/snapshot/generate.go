@@ -54,9 +54,9 @@ var (
 	// if the range is too small, the efficiency of the state recovery will decrease.
 	storageCheckRange = 1024
 
-	// errMissingTrie is returned if the target trie is missing while the generation
-	// is running. In this case the generation is aborted and wait the new signal.
-	errMissingTrie = errors.New("missing trie")
+	// errMissingTrie is returned if the target trie is missing during generation.
+	errMissingTrie       = errors.New("missing trie")
+	errGenerationStopped = errors.New("snapshot generation stopped")
 )
 
 // generateSnapshot regenerates a brand new snapshot based on an existing state
@@ -70,32 +70,34 @@ func generateSnapshot(diskdb ethdb.KeyValueStore, triedb *trie.Database, cache i
 		genMarker = []byte{} // Initialized but empty!
 	)
 	rawdb.WriteSnapshotRoot(batch, root)
-	journalProgress(batch, genMarker, stats)
+	journalProgress(batch, genMarker, stats, nil, nil)
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to write initialized state marker", "err", err)
 	}
 	base := &diskLayer{
-		diskdb:     diskdb,
-		triedb:     triedb,
-		root:       root,
-		cache:      fastcache.New(cache * 1024 * 1024),
-		genMarker:  genMarker,
-		genPending: make(chan struct{}),
-		genAbort:   make(chan chan *generatorStats),
+		diskdb:    diskdb,
+		triedb:    triedb,
+		root:      root,
+		cache:     fastcache.New(cache * 1024 * 1024),
+		genMarker: genMarker,
 	}
-	go base.generate(stats)
+	base.startGeneration(stats)
 	log.Debug("Start snapshot generation", "root", root)
 	return base
 }
 
 // journalProgress persists the generator stats into the database to resume later.
-func journalProgress(db ethdb.KeyValueWriter, marker []byte, stats *generatorStats) {
+func journalProgress(db ethdb.KeyValueWriter, marker []byte, stats *generatorStats, repairs map[common.Hash]struct{}, repairMarker []byte) {
 	// Write out the generator marker. Note it's a standalone disk layer generator
 	// which is not mixed with journal. It's ok if the generator is persisted while
 	// journal is not.
 	entry := journalGenerator{
-		Done:   marker == nil,
-		Marker: marker,
+		Done:         marker == nil,
+		Marker:       marker,
+		RepairMarker: repairMarker,
+	}
+	for hash := range repairs {
+		entry.StorageRepairs = append(entry.StorageRepairs, hash)
 	}
 	if stats != nil {
 		entry.Accounts = stats.accounts
@@ -475,19 +477,27 @@ func (dl *diskLayer) generateRange(ctx *generatorContext, trieId *trie.ID, prefi
 // checkAndFlush checks if an interruption signal is received or the
 // batch size has exceeded the allowance.
 func (dl *diskLayer) checkAndFlush(ctx *generatorContext, current []byte) error {
-	var abort chan *generatorStats
+	var stopped bool
 	select {
-	case abort = <-dl.genAbort:
+	case <-dl.genAbort:
+		stopped = true
 	default:
 	}
-	if ctx.batch.ValueSize() > ethdb.IdealBatchSize || abort != nil {
-		if bytes.Compare(current, dl.genMarker) < 0 {
+	if ctx.batch.ValueSize() > ethdb.IdealBatchSize || stopped {
+		if !ctx.repairing && bytes.Compare(current, dl.genMarker) < 0 {
 			log.Error("Snapshot generator went backwards", "current", fmt.Sprintf("%x", current), "genMarker", fmt.Sprintf("%x", dl.genMarker))
 		}
 		// Flush out the batch anyway no matter it's empty or not.
 		// It's possible that all the states are recovered and the
 		// generation indeed makes progress.
-		journalProgress(ctx.batch, current, ctx.stats)
+		marker, repairMarker := current, dl.repairMarker
+		if ctx.repairing {
+			marker = dl.genMarker
+			if current != nil {
+				repairMarker = current
+			}
+		}
+		journalProgress(ctx.batch, marker, ctx.stats, dl.storageRepairs, repairMarker)
 
 		if err := ctx.batch.Write(); err != nil {
 			return err
@@ -495,12 +505,12 @@ func (dl *diskLayer) checkAndFlush(ctx *generatorContext, current []byte) error 
 		ctx.batch.Reset()
 
 		dl.lock.Lock()
-		dl.genMarker = current
+		dl.genMarker, dl.repairMarker = marker, repairMarker
 		dl.lock.Unlock()
 
-		if abort != nil {
+		if stopped {
 			ctx.stats.Log("Aborting state snapshot generation", dl.root, current)
-			return newAbortErr(abort) // bubble up an error for interruption
+			return errGenerationStopped
 		}
 		// Don't hold the iterators too long, release them to let compactor works
 		ctx.reopenIterator(snapAccount)
@@ -524,10 +534,17 @@ func generateStorages(ctx *generatorContext, dl *diskLayer, stateRoot common.Has
 		if delete {
 			rawdb.DeleteStorageSnapshot(ctx.batch, account, common.BytesToHash(key))
 			snapWipedStorageMeter.Mark(1)
+			if ctx.repairing {
+				dl.cache.Del(append(account[:], key...))
+				return dl.checkAndFlush(ctx, append(account[:], key...))
+			}
 			return nil
 		}
 		if write {
 			rawdb.WriteStorageSnapshot(ctx.batch, account, common.BytesToHash(key), val)
+			if ctx.repairing {
+				dl.cache.Del(append(account[:], key...))
+			}
 			snapGeneratedStorageMeter.Mark(1)
 		} else {
 			snapRecoveredStorageMeter.Mark(1)
@@ -649,7 +666,7 @@ func generateAccounts(ctx *generatorContext, dl *diskLayer, accMarker []byte) er
 		id := trie.StateTrieID(dl.root)
 		exhausted, last, err := dl.generateRange(ctx, id, rawdb.SnapshotAccountPrefix, snapAccount, origin, accountRange, onAccount, FullAccountRLP)
 		if err != nil {
-			if _, ok := err.(*abortErr); !ok {
+			if !errors.Is(err, errGenerationStopped) {
 				log.Error("generateRange error", "err", err)
 			}
 			return err // The procedure it aborted, either by external signal or internal error.
@@ -667,15 +684,49 @@ func generateAccounts(ctx *generatorContext, dl *diskLayer, accMarker []byte) er
 	return nil
 }
 
-// generate is a background thread that iterates over the state and storage tries,
-// constructing the state snapshot. All the arguments are purely for statistics
-// gathering and logging, since the method surfs the blocks as they arrive, often
-// being restarted.
+func (dl *diskLayer) startGeneration(stats *generatorStats) {
+	dl.genPending = make(chan struct{})
+	dl.genAbort = make(chan struct{})
+	go dl.generate(stats)
+}
+
+// stopGeneration is serialized by the tree lock. The worker always closes
+// genPending, so a failed write cannot strand the caller waiting for a reply.
+func (dl *diskLayer) stopGeneration() (*generatorStats, error) {
+	if dl.genAbort == nil {
+		return nil, nil
+	}
+	close(dl.genAbort)
+	<-dl.genPending
+	dl.genAbort = nil
+	return dl.genStats, dl.genErr
+}
+
+// generate builds the snapshot and repairs pending storage until complete or stopped.
 func (dl *diskLayer) generate(stats *generatorStats) {
-	var (
-		accMarker []byte
-		abort     chan *generatorStats
-	)
+	defer close(dl.genPending)
+	if stats == nil {
+		stats = &generatorStats{start: time.Now()}
+	}
+	var err error
+	if dl.genMarker != nil {
+		err = dl.generateFullSnapshot(stats)
+	}
+	if err == nil {
+		err = dl.repairStorage(stats)
+	}
+	if err == nil {
+		return // Completed generation has already persisted its progress.
+	}
+	dl.genStats = stats
+	if !errors.Is(err, errGenerationStopped) {
+		dl.genErr = err
+		log.Error("Failed to generate state snapshot", "root", dl.root, "err", err)
+	}
+}
+
+func (dl *diskLayer) generateFullSnapshot(stats *generatorStats) error {
+	var accMarker []byte
 	if len(dl.genMarker) > 0 { // []byte{} is the start, use nil for that
 		accMarker = dl.genMarker[:common.HashLength]
 	}
@@ -693,31 +744,14 @@ func (dl *diskLayer) generate(stats *generatorStats) {
 	defer ctx.close()
 
 	if err := generateAccounts(ctx, dl, accMarker); err != nil {
-		// Extract the received interruption signal if exists
-		if aerr, ok := err.(*abortErr); ok {
-			abort = aerr.abort
-		} else {
-			stats.Log("generateAccounts failed", dl.root, dl.genMarker)
-			log.Error("generateAccounts error", "err", err)
-		}
-
-		// Aborted by internal error, wait the signal
-		if abort == nil {
-			abort = <-dl.genAbort
-		}
-		abort <- stats
-		return
+		return err
 	}
 	// Snapshot fully generated, set the marker to nil.
 	// Note even there is nothing to commit, persist the
 	// generator anyway to mark the snapshot is complete.
-	journalProgress(ctx.batch, nil, stats)
+	journalProgress(ctx.batch, nil, stats, dl.storageRepairs, dl.repairMarker)
 	if err := ctx.batch.Write(); err != nil {
-		log.Error("Failed to flush batch", "err", err)
-
-		abort = <-dl.genAbort
-		abort <- stats
-		return
+		return err
 	}
 	ctx.batch.Reset()
 
@@ -726,12 +760,85 @@ func (dl *diskLayer) generate(stats *generatorStats) {
 
 	dl.lock.Lock()
 	dl.genMarker = nil
-	close(dl.genPending)
 	dl.lock.Unlock()
+	return nil
+}
 
-	// Someone will be looking for us, wait it out
-	abort = <-dl.genAbort
-	abort <- nil
+// repairStorage uses bounded snapshot ranges at the durable layer's state root.
+// The pending account remains journaled until all of its flat slots are present.
+func (dl *diskLayer) repairStorage(stats *generatorStats) error {
+	if len(dl.storageRepairs) == 0 {
+		return nil
+	}
+	accounts, err := trie.NewStateTrie(trie.StateTrieID(dl.root), dl.triedb)
+	if err != nil {
+		return err
+	}
+	repair := func(hash common.Hash) error {
+		select {
+		case <-dl.genAbort:
+			return errGenerationStopped
+		default:
+		}
+		account, err := accounts.TryGetAccountByHash(hash)
+		if err != nil {
+			return err
+		}
+		root := emptyRoot
+		if account != nil {
+			root = account.Root
+		}
+		return dl.repairAccountStorage(stats, hash, root)
+	}
+	// Keep working on the checkpointed account across disk layer changes.
+	if len(dl.repairMarker) == 2*common.HashLength {
+		hash := common.BytesToHash(dl.repairMarker[:common.HashLength])
+		if _, pending := dl.storageRepairs[hash]; pending {
+			if err := repair(hash); err != nil {
+				return err
+			}
+		}
+	}
+	for hash := range dl.storageRepairs {
+		if err := repair(hash); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (dl *diskLayer) repairAccountStorage(stats *generatorStats, account, root common.Hash) error {
+	var seek []byte
+	if len(dl.repairMarker) == 2*common.HashLength && bytes.Equal(dl.repairMarker[:common.HashLength], account[:]) {
+		seek = increaseKey(common.CopyBytes(dl.repairMarker[common.HashLength:]))
+		if seek == nil { // The checkpoint reached the last possible slot.
+			return dl.finishStorageRepair(dl.diskdb.NewBatch(), stats, account)
+		}
+	}
+	ctx := newGeneratorContext(stats, dl.diskdb, account[:], append(account[:], seek...))
+	defer ctx.close()
+	ctx.repairing = true
+	if err := generateStorages(ctx, dl, dl.root, account, root, seek); err != nil {
+		return err
+	}
+	return dl.finishStorageRepair(ctx.batch, stats, account)
+}
+
+func (dl *diskLayer) finishStorageRepair(batch ethdb.Batch, stats *generatorStats, account common.Hash) error {
+	dl.lock.Lock()
+	defer dl.lock.Unlock()
+	marker := dl.repairMarker
+	if len(marker) == 2*common.HashLength && bytes.Equal(marker[:common.HashLength], account[:]) {
+		dl.repairMarker = nil
+	}
+	delete(dl.storageRepairs, account)
+	journalProgress(batch, dl.genMarker, stats, dl.storageRepairs, dl.repairMarker)
+	if err := batch.Write(); err != nil {
+		dl.storageRepairs[account] = struct{}{}
+		dl.repairMarker = marker
+		return err
+	}
+	return nil
 }
 
 // increaseKey increase the input key by one bit. Return nil if the entire
@@ -744,18 +851,4 @@ func increaseKey(key []byte) []byte {
 		}
 	}
 	return nil
-}
-
-// abortErr wraps an interruption signal received to represent the
-// generation is aborted by external processes.
-type abortErr struct {
-	abort chan *generatorStats
-}
-
-func newAbortErr(abort chan *generatorStats) error {
-	return &abortErr{abort: abort}
-}
-
-func (err *abortErr) Error() string {
-	return "aborted"
 }

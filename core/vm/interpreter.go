@@ -39,6 +39,8 @@ type Config struct {
 	// The actual implementation type of the wasm instance
 	// This option is used in the configuration or command line
 	WasmType WasmInsType
+	// Simulation uses separate, verified WASM modules for off-chain execution.
+	Simulation bool
 
 	// VM execution timeout duration (unit: ms)
 	VmTimeoutDuration uint64

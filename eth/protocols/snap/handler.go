@@ -373,7 +373,7 @@ func ServiceGetStorageRangesQuery(chain *core.BlockChain, req *GetStorageRangesP
 			limit, req.Limit = common.BytesToHash(req.Limit), nil
 		}
 		// Retrieve the requested state and bail out if non existent
-		it, err := chain.Snapshots().StorageIterator(req.Root, account, origin)
+		it, err := chain.Snapshots().StorageRangeIterator(req.Root, account, origin)
 		if err != nil {
 			return nil, nil
 		}
@@ -404,10 +404,14 @@ func ServiceGetStorageRangesQuery(chain *core.BlockChain, req *GetStorageRangesP
 				break
 			}
 		}
+		err = it.Error()
+		it.Release()
+		if err != nil {
+			return nil, nil
+		}
 		if len(storage) > 0 {
 			slots = append(slots, storage)
 		}
-		it.Release()
 
 		// Generate the Merkle proofs for the first and last storage slot, but
 		// only if the response was capped. If the entire storage trie included

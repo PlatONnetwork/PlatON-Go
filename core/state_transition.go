@@ -338,6 +338,10 @@ func (st *StateTransition) isContractIvk() bool {
 // However if any consensus issue encountered, return the error directly with
 // nil evm execution result.
 func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
+	parent := st.evm.Context.Ctx
+	if parent != nil && parent.Err() != nil {
+		return nil, parent.Err()
+	}
 	// Reject oversized init code before buyGas. A later return would leave
 	// the gas pool and the sender's prepaid balance deducted.
 	if st.msg.To() == nil && len(st.data) > params.MaxInitCodeSize && st.hawkingActive() {
@@ -395,18 +399,20 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 
 	// Limit the time it takes for a virtual machine to execute the smart contract,
 	// Except precompiled contracts.
-	ctx := context.Background()
-	var cancelFn context.CancelFunc
 	if st.evm.GetVMConfig().VmTimeoutDuration > 0 &&
 		(contractCreation || !vm.IsPrecompiledContract(*(msg.To()), st.evm.ChainConfig().Rules(st.evm.Context.BlockNumber), gov.NewGov(st.evm.SnapshotDB).Gte150VersionState(st.state))) {
 		timeout := time.Duration(st.evm.GetVMConfig().VmTimeoutDuration) * time.Millisecond
-		ctx, cancelFn = context.WithTimeout(ctx, timeout)
-	} else {
-		ctx, cancelFn = context.WithCancel(ctx)
+		ctx := parent
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		st.evm.Context.Ctx = ctx
+		defer func() {
+			cancel()
+			st.evm.Context.Ctx = parent
+		}()
 	}
-	defer cancelFn()
-	// set req context to vm context
-	st.evm.Context.Ctx = ctx
 
 	pauli := gov.NewGov(st.evm.SnapshotDB).Gte150VersionState(st.state)
 
@@ -432,6 +438,16 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 		ret, st.gas, vmerr = st.evm.Call(sender, st.to(), st.data, st.gas, st.value)
 	}
 
+	if parent != nil && parent.Err() != nil {
+		return nil, parent.Err()
+	}
+	if hawking {
+		if state, ok := st.state.(interface{ Error() error }); ok {
+			if err := state.Error(); err != nil {
+				return nil, fmt.Errorf("cannot execute with unavailable state: %w", err)
+			}
+		}
+	}
 	if vmerr != nil {
 		log.Info("VM returned with error", "blockNumber", st.evm.Context.BlockNumber, "txHash", st.evm.StateDB.TxHash().TerminalString(), "err", vmerr)
 		// A possible consensus-error would be if there wasn't

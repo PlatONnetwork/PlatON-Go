@@ -99,6 +99,9 @@ type StateDB struct {
 	// Transient storage
 	transientStorage transientStorage
 
+	// Migrated-storage rules for the block being executed or queried.
+	hawkingStorageMigration bool
+
 	// Journal of state modifications. This is the backbone of
 	// Snapshot and RevertToSnapshot.
 	journal        *journal
@@ -192,6 +195,8 @@ func (s *StateDB) NewStateDB() *StateDB {
 		transientStorage:     newTransientStorage(),
 		clearReferenceFunc:   make([]func(), 0),
 		originRoot:           s.Root(),
+
+		hawkingStorageMigration: s.hawkingStorageMigration,
 	}
 
 	index := s.AddReferenceFunc(stateDB.clearParentRef)
@@ -225,6 +230,14 @@ func (s *StateDB) Error() error {
 	return s.dbErr
 }
 
+// ExecutionError reports database errors that prevent publishing Hawking state.
+func (s *StateDB) ExecutionError() error {
+	if s.hawkingStorageMigration {
+		return s.Error()
+	}
+	return nil
+}
+
 // Reset clears out all ephemeral state objects from the state db, but keeps
 // the underlying state trie to avoid reloading data for the next operations.
 func (s *StateDB) Reset(root common.Hash) error {
@@ -240,6 +253,8 @@ func (s *StateDB) Reset(root common.Hash) error {
 	s.stateObjectsDestruct = make(map[common.Address]struct{})
 	s.thash = common.Hash{}
 	s.txIndex = 0
+	s.dbErr = nil
+	s.hawkingStorageMigration = false
 	s.logs = make(map[common.Hash][]*types.Log)
 	s.logSize = 0
 	s.preimages = make(map[common.Hash][]byte)
@@ -522,6 +537,9 @@ func (s *StateDB) SetState(address common.Address, key, value []byte) {
 // SetStorage replaces the entire storage for the specified account with given
 // storage. This function should only be used for debugging.
 func (s *StateDB) SetStorage(addr common.Address, storage map[common.Hash]common.Hash) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
 	// SetStorage needs to wipe existing storage. We achieve this by pretending
 	// that the account self-destructed earlier in this block, by flagging
 	// it in stateObjectsDestruct. The effect of doing so is that storage lookups
@@ -529,8 +547,14 @@ func (s *StateDB) SetStorage(addr common.Address, storage map[common.Hash]common
 	// to a previous incarnation of the object.
 	s.stateObjectsDestruct[addr] = struct{}{}
 	stateObject := s.GetOrNewStateObject(addr)
+	stateObject.storageOverridden = true
+	stateObject.data.Root = emptyRoot
+	stateObject.trie = nil
+	clear(stateObject.originStorage)
+	clear(stateObject.pendingStorage)
+	clear(stateObject.dirtyStorage)
 	for k, v := range storage {
-		stateObject.SetState(s.db, k[:], v[:])
+		stateObject.SetState(s.db, k[:], stateObject.getPrefixValue(s.originRoot.Bytes(), k[:], v[:]))
 	}
 }
 
@@ -958,23 +982,42 @@ func (db *StateDB) ForEachStorage(addr common.Address, cb func(key, value []byte
 	return nil
 }
 
+// MigrateStorage installs the source's storage on the freshly created destination.
+// The destination account's creation or reset is already in the journal.
 func (db *StateDB) MigrateStorage(from, to common.Address) {
 	fromObj := db.getStateObject(from)
 	toObj := db.getStateObject(to)
 	if nil != fromObj && nil != toObj {
+		if fromObj.trie != nil {
+			if db.hawkingStorageMigration {
+				storageTrie, ok := fromObj.trie.(*trie.StateTrie)
+				if !ok {
+					db.setError(fmt.Errorf("cannot migrate storage trie of type %T", fromObj.trie))
+					return
+				}
+				toObj.trie = storageTrie.CopyWithOwner(toObj.addrHash)
+			} else {
+				toObj.trie = db.db.CopyTrie(fromObj.trie)
+			}
+		}
 		// replace storage key prefix
 		toObj.data.StorageKeyPrefix = make([]byte, len(fromObj.data.StorageKeyPrefix))
 		copy(toObj.data.StorageKeyPrefix, fromObj.data.StorageKeyPrefix)
 		// replace storageRootHash
 		toObj.data.Root = fromObj.data.Root
-		// replace storageTrie
-		if nil != fromObj.trie {
-			toObj.trie = db.db.CopyTrie(fromObj.trie)
-		}
 		// replace storage
 		toObj.dirtyStorage = fromObj.dirtyStorage.Copy()
 		toObj.originStorage = fromObj.originStorage.Copy()
+		if db.hawkingStorageMigration {
+			toObj.pendingStorage = fromObj.pendingStorage.Copy()
+			toObj.storageMigrated = true
+		}
 	}
+}
+
+// SetHawkingStorageMigration selects the storage rules before accessing a block's state.
+func (s *StateDB) SetHawkingStorageMigration(active bool) {
+	s.hawkingStorageMigration = active
 }
 
 // Copy creates a deep, independent copy of the state.
@@ -996,9 +1039,12 @@ func (s *StateDB) Copy() *StateDB {
 		logs:                 make(map[common.Hash][]*types.Log, len(s.logs)),
 		logSize:              s.logSize,
 		preimages:            make(map[common.Hash][]byte, len(s.preimages)),
+		dbErr:                s.dbErr,
 		journal:              newJournal(),
 		clearReferenceFunc:   make([]func(), 0),
 		originRoot:           s.originRoot,
+
+		hawkingStorageMigration: s.hawkingStorageMigration,
 	}
 
 	// Copy the dirty states, logs, and preimages
@@ -1241,6 +1287,7 @@ func (s *StateDB) clearJournalAndRefund() {
 // - Add coinbase to access list (EIP-3651)
 // - Reset transient storage (EIP-1153)
 func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
+	s.SetHawkingStorageMigration(rules.IsHawking)
 	if rules.IsPauli {
 		// Clear out any leftover from previous executions
 		al := newAccessList()
@@ -1306,27 +1353,93 @@ func (s *StateDB) SlotInAccessList(addr common.Address, slot common.Hash) (addre
 // Since the execution and submission of the block are parallel
 // the snapshot needs to be updated before the state is committed.
 func (s *StateDB) UpdateSnaps() error {
-	// If snapshotting is enabled, update the snapshot tree with this new version
-	if s.snap != nil {
-		s.lock.Lock()
-		defer s.lock.Unlock()
+	s.lock.Lock()
+	defer s.lock.Unlock()
 
-		// Finalize any pending changes and merge everything into the tries
-		root := s.IntermediateRoot(true)
+	if err := s.ExecutionError(); err != nil {
+		return err
+	}
+	if s.snap == nil || s.snapAccounts == nil {
+		return nil
+	}
 
-		if metrics.EnabledExpensive {
-			defer func(start time.Time) { s.SnapshotCommits += time.Since(start) }(time.Now())
+	// Finalize any pending changes and merge everything into the tries.
+	root := s.IntermediateRoot(true)
+	if err := s.ExecutionError(); err != nil {
+		return err
+	}
+	if metrics.EnabledExpensive {
+		defer func(start time.Time) { s.SnapshotCommits += time.Since(start) }(time.Now())
+	}
+	if parent := s.snap.Root(); parent != root {
+		destructs := s.convertAccountSet(s.stateObjectsDestruct)
+		repairs := s.snapshotMigratedStorage(destructs)
+		if err := s.snaps.UpdateWithStorageRepairs(root, parent, destructs, s.snapAccounts, s.snapStorage, repairs); err != nil {
+			log.Warn("Failed to update snapshot tree", "from", parent, "to", root, "err", err)
 		}
-		// Only update if there's a state transition
-		if parent := s.snap.Root(); parent != root {
-			if err := s.snaps.Update(root, parent, s.convertAccountSet(s.stateObjectsDestruct), s.snapAccounts, s.snapStorage); err != nil {
-				log.Warn("Failed to update snapshot tree", "from", parent, "to", root, "err", err)
+	}
+	s.snapAccounts, s.snapStorage = nil, nil
+	return nil
+}
+
+// snapshotMigratedStorage has a per-block budget. Larger storage tries are
+// repaired by the snapshot generator once the corresponding diff reaches disk.
+func (s *StateDB) snapshotMigratedStorage(destructs map[common.Hash]struct{}) map[common.Hash]struct{} {
+	const (
+		slotLimit = 512
+		byteLimit = 512 * 1024
+	)
+	slots, size := slotLimit, byteLimit
+	var repairs map[common.Hash]struct{}
+	for addr := range s.stateObjectsDirty {
+		obj := s.stateObjects[addr]
+		if obj.deleted || !obj.storageMigrated {
+			continue
+		}
+		destructs[obj.addrHash] = struct{}{}
+		if obj.data.Root == emptyRoot {
+			delete(s.snapStorage, obj.addrHash)
+			continue
+		}
+		if slots > 0 && size > 0 {
+			if storage, ok := readSnapshotStorage(s.db, obj, &slots, &size); ok {
+				s.snapStorage[obj.addrHash] = storage
+				continue
 			}
 		}
-		s.snapAccounts, s.snapStorage = nil, nil
-
+		if repairs == nil {
+			repairs = make(map[common.Hash]struct{})
+		}
+		repairs[obj.addrHash] = struct{}{}
 	}
-	return nil
+	return repairs
+}
+
+func readSnapshotStorage(db Database, obj *stateObject, slots, size *int) (map[common.Hash][]byte, bool) {
+	*slots -= 1 // Reserve work for opening or copying the storage trie.
+	var tree Trie
+	if obj.trie == nil {
+		var err error
+		tree, err = db.OpenStorageTrie(obj.db.originalRoot, obj.addrHash, obj.data.Root)
+		if err != nil {
+			return nil, false
+		}
+	} else {
+		tree = db.CopyTrie(obj.trie)
+	}
+	it := trie.NewIterator(tree.NodeIterator(nil))
+	storage := make(map[common.Hash][]byte)
+	for it.Next() {
+		cost := common.HashLength + len(it.Value)
+		if *slots == 0 || *size < cost {
+			*size = 0 // Defer the rest of the block after reaching the budget.
+			return nil, false
+		}
+		*slots -= 1
+		*size -= cost
+		storage[common.BytesToHash(it.Key)] = common.CopyBytes(it.Value)
+	}
+	return storage, it.Err == nil
 }
 
 // Commit writes the state to the underlying in-memory trie database.
@@ -1334,8 +1447,14 @@ func (s *StateDB) Commit(deleteEmptyObjects bool) (common.Hash, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
+	if err := s.ExecutionError(); err != nil {
+		return common.Hash{}, err
+	}
 	// Finalize any pending changes and merge everything into the tries
 	s.IntermediateRoot(deleteEmptyObjects)
+	if err := s.ExecutionError(); err != nil {
+		return common.Hash{}, err
+	}
 
 	// Increasing node version in memory database
 	s.db.TrieDB().IncrVersion()
