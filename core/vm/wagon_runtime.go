@@ -860,6 +860,16 @@ func limitWasmBuffer(ctx *VMContext, n uint32) {
 	}
 }
 
+func checkWasmBuffer(ctx *VMContext, proc *exec.Process, offset, size uint32) {
+	if ctx.config.Simulation {
+		if uint64(offset)+uint64(size) > uint64(proc.MemSize()) {
+			panic(ErrOutOfGas)
+		}
+		ctx.evm.wasmSimulation.budget.charge(uint64(size))
+	}
+	limitWasmBuffer(ctx, size)
+}
+
 // wasmDeployPayer is the account charged for platon_deploy value.
 // After Hawking that is the WASM contract itself; before Hawking it stays the caller.
 func wasmDeployPayer(ctx *VMContext) common.Address {
@@ -1018,7 +1028,7 @@ func Sha3(proc *exec.Process, src uint32, srcLen uint32, dst uint32, dstLen uint
 	}
 
 	checkGas(ctx, gas)
-	limitWasmBuffer(ctx, srcLen)
+	checkWasmBuffer(ctx, proc, src, srcLen)
 
 	data := make([]byte, srcLen)
 	_, err := proc.ReadAt(data, int64(src))
@@ -1045,7 +1055,7 @@ func CallerNonce(proc *exec.Process) uint64 {
 func Transfer(proc *exec.Process, dst uint32, amount uint32, len uint32) int32 {
 	ctx := proc.HostCtx().(*VMContext)
 	rejectWasmWriteInReadOnly(ctx)
-	limitWasmBuffer(ctx, len)
+	checkWasmBuffer(ctx, proc, amount, len)
 	address := make([]byte, common.AddressLength)
 
 	_, err := proc.ReadAt(address, int64(dst))
@@ -1107,8 +1117,8 @@ func SetState(proc *exec.Process, key uint32, keyLen uint32, val uint32, valLen 
 	if ctx.readOnly {
 		panic(ErrWASMWriteProtection)
 	}
-	limitWasmBuffer(ctx, keyLen)
-	limitWasmBuffer(ctx, valLen)
+	checkWasmBuffer(ctx, proc, key, keyLen)
+	checkWasmBuffer(ctx, proc, val, valLen)
 
 	keyBuf := make([]byte, keyLen)
 	_, err := proc.ReadAt(keyBuf, int64(key))
@@ -1161,7 +1171,7 @@ func SetState(proc *exec.Process, key uint32, keyLen uint32, val uint32, valLen 
 
 func GetStateLength(proc *exec.Process, key uint32, keyLen uint32) uint32 {
 	ctx := proc.HostCtx().(*VMContext)
-	limitWasmBuffer(ctx, keyLen)
+	checkWasmBuffer(ctx, proc, key, keyLen)
 	keyBuf := make([]byte, keyLen)
 	_, err := proc.ReadAt(keyBuf, int64(key))
 	if nil != err {
@@ -1177,7 +1187,7 @@ func GetStateLength(proc *exec.Process, key uint32, keyLen uint32) uint32 {
 func GetState(proc *exec.Process, key uint32, keyLen uint32, val uint32, valLen uint32) int32 {
 	ctx := proc.HostCtx().(*VMContext)
 	checkGas(ctx, ctx.gasTable.SLoad)
-	limitWasmBuffer(ctx, keyLen)
+	checkWasmBuffer(ctx, proc, key, keyLen)
 
 	keyBuf := make([]byte, keyLen)
 	_, err := proc.ReadAt(keyBuf, int64(key))
@@ -1241,7 +1251,7 @@ func ReturnContract(proc *exec.Process, dst uint32, len uint32) {
 	}
 
 	checkGas(ctx, gas)
-	limitWasmBuffer(ctx, len)
+	checkWasmBuffer(ctx, proc, dst, len)
 	ctx.Output = make([]byte, len)
 	_, err := proc.ReadAt(ctx.Output, int64(dst))
 	if err != nil {
@@ -1273,7 +1283,7 @@ func Debug(proc *exec.Process, dst uint32, len uint32) {
 		panic(errGasUintOverflow)
 	}
 	checkGas(ctx, gas)
-	limitWasmBuffer(ctx, len)
+	checkWasmBuffer(ctx, proc, dst, len)
 
 	buf := make([]byte, len)
 	_, err := proc.ReadAt(buf, int64(dst))
@@ -1287,9 +1297,9 @@ func Debug(proc *exec.Process, dst uint32, len uint32) {
 func CallContract(proc *exec.Process, addrPtr, args, argsLen, val, valLen, callCost, callCostLen uint32) int32 {
 	ctx := proc.HostCtx().(*VMContext)
 	rejectWasmWriteInReadOnly(ctx)
-	limitWasmBuffer(ctx, argsLen)
-	limitWasmBuffer(ctx, valLen)
-	limitWasmBuffer(ctx, callCostLen)
+	checkWasmBuffer(ctx, proc, args, argsLen)
+	checkWasmBuffer(ctx, proc, val, valLen)
+	checkWasmBuffer(ctx, proc, callCost, callCostLen)
 
 	address := make([]byte, common.AddressLength)
 	_, err := proc.ReadAt(address, int64(addrPtr))
@@ -1383,8 +1393,8 @@ func CallContract(proc *exec.Process, addrPtr, args, argsLen, val, valLen, callC
 func DelegateCallContract(proc *exec.Process, addrPtr, params, paramsLen, callCost, callCostLen uint32) int32 {
 	ctx := proc.HostCtx().(*VMContext)
 	rejectWasmWriteInReadOnly(ctx)
-	limitWasmBuffer(ctx, paramsLen)
-	limitWasmBuffer(ctx, callCostLen)
+	checkWasmBuffer(ctx, proc, params, paramsLen)
+	checkWasmBuffer(ctx, proc, callCost, callCostLen)
 
 	address := make([]byte, common.AddressLength)
 	_, err := proc.ReadAt(address, int64(addrPtr))
@@ -1452,8 +1462,8 @@ func DelegateCallContract(proc *exec.Process, addrPtr, params, paramsLen, callCo
 
 func StaticCallContract(proc *exec.Process, addrPtr, params, paramsLen, callCost, callCostLen uint32) int32 {
 	ctx := proc.HostCtx().(*VMContext)
-	limitWasmBuffer(ctx, paramsLen)
-	limitWasmBuffer(ctx, callCostLen)
+	checkWasmBuffer(ctx, proc, params, paramsLen)
+	checkWasmBuffer(ctx, proc, callCost, callCostLen)
 
 	address := make([]byte, common.AddressLength)
 	_, err := proc.ReadAt(address, int64(addrPtr))
@@ -1560,7 +1570,7 @@ func MigrateContract(proc *exec.Process, newAddr, args, argsLen, val, valLen, ca
 	// Cost of gas
 	ctx := proc.HostCtx().(*VMContext)
 	checkGas(ctx, ctx.gasTable.SLoad)
-	limitWasmBuffer(ctx, argsLen)
+	checkWasmBuffer(ctx, proc, args, argsLen)
 
 	// get input
 	input := make([]byte, argsLen)
@@ -1578,8 +1588,8 @@ func MigrateInnerContract(proc *exec.Process, newAddr, val, valLen, callCost, ca
 	if ctx.readOnly {
 		panic(ErrWASMWriteProtection)
 	}
-	limitWasmBuffer(ctx, valLen)
-	limitWasmBuffer(ctx, callCostLen)
+	checkWasmBuffer(ctx, proc, val, valLen)
+	checkWasmBuffer(ctx, proc, callCost, callCostLen)
 
 	// check call depth
 	if ctx.evm.depth > int(params.CallCreateDepth) {
@@ -1742,7 +1752,7 @@ func MigrateCloneContract(proc *exec.Process, oldAddr, newAddr, args, argsLen, v
 	}
 
 	// get init args
-	limitWasmBuffer(ctx, argsLen)
+	checkWasmBuffer(ctx, proc, args, argsLen)
 	initArgs := make([]byte, argsLen)
 	if _, err := proc.ReadAt(initArgs, int64(args)); nil != err {
 		panic(err)
@@ -1779,7 +1789,7 @@ func EmitEvent(proc *exec.Process, indexesPtr, indexesLen, args, argsLen uint32)
 	topics := make([]common.Hash, 0)
 
 	if indexesLen != 0 {
-		limitWasmBuffer(ctx, indexesLen)
+		checkWasmBuffer(ctx, proc, indexesPtr, indexesLen)
 		indexes := make([]byte, indexesLen)
 		_, err := proc.ReadAt(indexes, int64(indexesPtr))
 		if nil != err {
@@ -1822,7 +1832,7 @@ func EmitEvent(proc *exec.Process, indexesPtr, indexesLen, args, argsLen uint32)
 		}
 	}
 
-	limitWasmBuffer(ctx, argsLen)
+	checkWasmBuffer(ctx, proc, args, argsLen)
 	input := make([]byte, argsLen)
 	_, err := proc.ReadAt(input, int64(args))
 	if nil != err {
@@ -1844,7 +1854,7 @@ func Ecrecover(proc *exec.Process, hashPtr, sigPtr, sigLen, addrPtr uint32) int3
 	ctx := proc.HostCtx().(*VMContext)
 
 	checkGas(ctx, params.EcrecoverGas)
-	limitWasmBuffer(ctx, sigLen)
+	checkWasmBuffer(ctx, proc, sigPtr, sigLen)
 	hash := make([]byte, 32)
 	_, err := proc.ReadAt(hash, int64(hashPtr))
 	if err != nil {
@@ -1881,7 +1891,7 @@ func Ripemd160(proc *exec.Process, inputPtr, inputLen uint32, outputPtr uint32) 
 		panic(errGasUintOverflow)
 	}
 	checkGas(ctx, gas)
-	limitWasmBuffer(ctx, inputLen)
+	checkWasmBuffer(ctx, proc, inputPtr, inputLen)
 
 	input := make([]byte, inputLen)
 	_, err := proc.ReadAt(input, int64(inputPtr))
@@ -1908,7 +1918,7 @@ func Sha256(proc *exec.Process, inputPtr, inputLen uint32, outputPtr uint32) {
 		panic(errGasUintOverflow)
 	}
 	checkGas(ctx, gas)
-	limitWasmBuffer(ctx, inputLen)
+	checkWasmBuffer(ctx, proc, inputPtr, inputLen)
 
 	input := make([]byte, inputLen)
 	_, err := proc.ReadAt(input, int64(inputPtr))
@@ -2068,7 +2078,7 @@ func RlpBytes(proc *exec.Process, src uint32, length uint32, dest uint32) {
 	)
 
 	// read data
-	limitWasmBuffer(ctx, length)
+	checkWasmBuffer(ctx, proc, src, length)
 	data := make([]byte, length)
 	_, err := proc.ReadAt(data, int64(src))
 	if nil != err {
@@ -2134,7 +2144,7 @@ func RlpList(proc *exec.Process, src uint32, length uint32, dest uint32) {
 	)
 
 	// read data
-	limitWasmBuffer(ctx, length)
+	checkWasmBuffer(ctx, proc, src, length)
 	data := make([]byte, length)
 	_, err := proc.ReadAt(data, int64(src))
 	if nil != err {
@@ -2228,7 +2238,7 @@ func PlatonDeploy(proc *exec.Process, newAddr, args, argsLen, val, valLen, callC
 	// Cost of gas
 	ctx := proc.HostCtx().(*VMContext)
 	checkGas(ctx, ctx.gasTable.SLoad)
-	limitWasmBuffer(ctx, argsLen)
+	checkWasmBuffer(ctx, proc, args, argsLen)
 
 	// get input
 	input := make([]byte, argsLen)
@@ -2246,8 +2256,8 @@ func CreateContract(proc *exec.Process, newAddr, val, valLen, callCost, callCost
 	if ctx.readOnly {
 		panic(ErrWASMWriteProtection)
 	}
-	limitWasmBuffer(ctx, valLen)
-	limitWasmBuffer(ctx, callCostLen)
+	checkWasmBuffer(ctx, proc, val, valLen)
+	checkWasmBuffer(ctx, proc, callCost, callCostLen)
 
 	// check call depth
 	if ctx.evm.depth > int(params.CallCreateDepth) {
@@ -2397,7 +2407,7 @@ func PlatonClone(proc *exec.Process, oldAddr, newAddr, args, argsLen, val, valLe
 	}
 
 	// get init args
-	limitWasmBuffer(ctx, argsLen)
+	checkWasmBuffer(ctx, proc, args, argsLen)
 	initArgs := make([]byte, argsLen)
 	if _, err := proc.ReadAt(initArgs, int64(args)); nil != err {
 		panic(err)

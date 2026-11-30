@@ -24,6 +24,7 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/common"
 	"github.com/PlatONnetwork/PlatON-Go/core/rawdb"
 	"github.com/PlatONnetwork/PlatON-Go/ethdb"
+	"github.com/PlatONnetwork/PlatON-Go/trie"
 )
 
 // Iterator is an iterator to step over all the accounts or the specific
@@ -66,6 +67,15 @@ type StorageIterator interface {
 	// be returned if the iterator becomes invalid
 	Slot() []byte
 }
+
+type trieStorageIterator struct {
+	*trie.Iterator
+}
+
+func (it *trieStorageIterator) Error() error      { return it.Err }
+func (it *trieStorageIterator) Hash() common.Hash { return common.BytesToHash(it.Key) }
+func (it *trieStorageIterator) Slot() []byte      { return it.Value }
+func (it *trieStorageIterator) Release()          {}
 
 // diffAccountIterator is an account iterator that steps over the accounts (both
 // live and deleted) contained within a single diff layer. Higher order iterators

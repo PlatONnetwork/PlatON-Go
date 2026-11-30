@@ -270,7 +270,8 @@ type EVM struct {
 	// callGasTemp holds the gas available for the current call. This is needed because the
 	// available gas is calculated in gasCall* according to the 63/64 rule and later
 	// applied in opCall*.
-	callGasTemp uint64
+	callGasTemp    uint64
+	wasmSimulation *wasmSimulation
 }
 
 // NewEVM returns a new EVM. The returned EVM is not thread safe and should
@@ -298,6 +299,7 @@ func NewEVM(blockCtx BlockContext, txCtx TxContext, snapshotDB snapshotdb.DB, st
 func (evm *EVM) Reset(txCtx TxContext, statedb StateDB) {
 	evm.TxContext = txCtx
 	evm.StateDB = statedb
+	evm.wasmSimulation = nil
 }
 
 func (evm *EVM) RevertToDBSnapshot(snapshotDBID, stateDBID int) {

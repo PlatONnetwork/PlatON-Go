@@ -4,6 +4,8 @@
 package vm
 
 import (
+	"bytes"
+	"context"
 	"math/big"
 	"testing"
 
@@ -11,10 +13,109 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/core/rawdb"
 	"github.com/PlatONnetwork/PlatON-Go/core/snapshotdb"
 	"github.com/PlatONnetwork/PlatON-Go/core/state"
+	"github.com/PlatONnetwork/PlatON-Go/core/state/snapshot"
+	"github.com/PlatONnetwork/PlatON-Go/core/types"
+	"github.com/PlatONnetwork/PlatON-Go/crypto"
 	"github.com/PlatONnetwork/PlatON-Go/params"
 	"github.com/PlatONnetwork/PlatON-Go/x/gov"
 	"github.com/PlatONnetwork/wagon/exec"
+	"github.com/stretchr/testify/require"
 )
+
+func TestWasmMigrationWithSnapshotsAtHawking(t *testing.T) {
+	input := deployData(t, "init", "./testdata/contract_hello.wasm")
+	code, _, err := disassemblyDeployCode(input)
+	require.NoError(t, err)
+
+	config := &params.ChainConfig{
+		GenesisVersion: params.FORKVERSION_1_5_0,
+		HawkingBlock:   big.NewInt(10),
+	}
+	caller, source := common.Address{1}, common.Address{2}
+	key, value := []byte("migration-key"), bytes.Repeat([]byte{0x33}, 32)
+	pendingKey := []byte("pending-key")
+	for _, test := range []struct {
+		name  string
+		extra int64
+	}{
+		{name: "zero value"},
+		{name: "one LAT", extra: params.LAT},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			disk := rawdb.NewMemoryDatabase()
+			defer disk.Close()
+			db := state.NewDatabase(disk)
+			snaps, err := snapshot.New(snapshot.Config{CacheSize: 1}, disk, db.TrieDB(), types.EmptyRootHash)
+			require.NoError(t, err)
+			commit := func(s *state.StateDB) common.Hash {
+				t.Helper()
+				require.NoError(t, s.UpdateSnaps())
+				root, err := s.Commit(true)
+				require.NoError(t, err)
+				require.NoError(t, db.TrieDB().Commit(root, false, false))
+				return root
+			}
+			before, err := state.New(types.EmptyRootHash, db, snaps)
+			require.NoError(t, err)
+			before.SetBalance(caller, big.NewInt(params.LAT))
+			before.SetBalance(source, big.NewInt(2*params.LAT))
+			before.SetNonce(source, 1)
+			before.SetCode(source, code)
+			before.SetState(source, key, value)
+
+			statedb, err := state.New(commit(before), db, snaps)
+			require.NoError(t, err)
+			statedb.SetState(source, pendingKey, value)
+			statedb.Finalise(true)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			blockContext := BlockContext{
+				Ctx:         ctx,
+				BlockNumber: config.HawkingBlock,
+				CanTransfer: func(db StateDB, from common.Address, amount *big.Int) bool {
+					return db.GetBalance(from).Cmp(amount) >= 0
+				},
+				Transfer: func(db StateDB, from, to common.Address, amount *big.Int) {
+					db.SubBalance(from, amount)
+					db.AddBalance(to, amount)
+				},
+			}
+			vmConfig := Config{WasmType: Wagon}
+			evm := NewEVM(blockContext, TxContext{}, nil, statedb, config, vmConfig)
+			rules := config.Rules(config.HawkingBlock)
+			statedb.Prepare(rules, caller, common.Address{}, &source, nil, nil)
+			machine := newTestVM(evm)
+			machine.SetHostCtx(&VMContext{
+				evm:      evm,
+				contract: NewContract(AccountRef(caller), AccountRef(source), new(big.Int), 9_000_000),
+				config:   vmConfig,
+				gasTable: config.GasTable(config.HawkingBlock),
+			})
+			proc := exec.NewProcess(machine)
+			const outputOffset, valueOffset, gasOffset, inputOffset = 0, 32, 64, 96
+			valueBytes := big.NewInt(test.extra).FillBytes(make([]byte, 8))
+			_, err = proc.WriteAt(valueBytes, valueOffset)
+			require.NoError(t, err)
+			_, err = proc.WriteAt(input, inputOffset)
+			require.NoError(t, err)
+			require.Zero(t, MigrateContract(proc, outputOffset, inputOffset, uint32(len(input)), valueOffset, 8, gasOffset, 8))
+
+			var destination common.Address
+			_, err = proc.ReadAt(destination[:], outputOffset)
+			require.NoError(t, err)
+			require.Equal(t, crypto.CreateAddress(source, 1), destination)
+			after, err := state.New(commit(statedb), db, snaps)
+			require.NoError(t, err)
+			after.SetHawkingStorageMigration(rules.IsHawking)
+			require.False(t, after.Exist(source))
+			require.Equal(t, code, after.GetCode(destination))
+			require.Equal(t, big.NewInt(params.LAT-test.extra), after.GetBalance(caller))
+			require.Equal(t, big.NewInt(2*params.LAT+test.extra), after.GetBalance(destination))
+			require.Equal(t, value, after.GetState(destination, key))
+			require.Equal(t, value, after.GetState(destination, pendingKey))
+		})
+	}
+}
 
 func TestWasmMigrationBufferGas(t *testing.T) {
 	for _, active := range []bool{false, true} {

@@ -90,9 +90,11 @@ type stateObject struct {
 	// Cache flags.
 	// When an object is marked suicided it will be delete from the trie
 	// during the "update" phase of the state transition.
-	dirtyCode bool // true if the code was updated
-	suicided  bool
-	deleted   bool
+	dirtyCode         bool // true if the code was updated
+	suicided          bool
+	deleted           bool
+	storageMigrated   bool // Snapshot storage must be replaced for this account.
+	storageOverridden bool // A simulation replaced the entire storage.
 }
 
 // empty returns whether the account is considered empty.
@@ -134,6 +136,9 @@ func (s *stateObject) EncodeRLP(w io.Writer) error {
 func (s *stateObject) setError(err error) {
 	if s.dbErr == nil {
 		s.dbErr = err
+	}
+	if s.db.hawkingStorageMigration && s.hasMigratedStorage() {
+		s.db.setError(err)
 	}
 }
 
@@ -177,10 +182,14 @@ func (s *stateObject) GetState(db Database, key []byte) []byte {
 	return s.GetCommittedState(db, key)
 }
 
-func (s *stateObject) getCommittedStateCache(key []byte) []byte {
+func (s *stateObject) getCommittedStateCache(key []byte, skipParent bool) []byte {
 	value, cached := s.originStorage[string(key)]
 	if cached {
 		return value
+	}
+	if skipParent {
+		// The parent cache belongs to the previous storage incarnation.
+		return nil
 	}
 
 	s.db.refLock.Lock()
@@ -212,40 +221,43 @@ func (s *stateObject) getCommittedStateCache(key []byte) []byte {
 	return nil
 }
 
+func (s *stateObject) hasMigratedStorage() bool {
+	return len(s.data.StorageKeyPrefix) == common.AddressLength && !bytes.Equal(s.data.StorageKeyPrefix, s.address[:])
+}
+
 // GetCommittedState retrieves a value from the committed account storage trie.
 func (s *stateObject) GetCommittedState(db Database, key []byte) []byte {
 	// If we have a pending write or clean cached, return that
 	if value, pending := s.pendingStorage[string(key)]; pending {
 		return value
 	}
+	migrated := s.db.hawkingStorageMigration && s.hasMigratedStorage()
 	// If we have the original value cached, return that
-	if value := s.getCommittedStateCache(key); len(value) != 0 {
+	if value := s.getCommittedStateCache(key, migrated || s.storageOverridden); len(value) != 0 {
 		return value
 	}
 
-	// If the object was destructed in *this* block (and potentially resurrected),
-	// the storage has been cleared out, and we should *not* consult the previous
-	// database about any storage values. The only possible alternatives are:
-	//   1) resurrect happened, and new slot values were set -- those should
-	//      have been handles via pendingStorage above.
-	//   2) we don't have new values, and can deliver empty response back
-	if _, destructed := s.db.stateObjectsDestruct[s.address]; destructed {
+	// A recreated account normally starts with empty storage. Pending writes
+	// were checked above. A migrated account carries its inherited trie.
+	if _, destructed := s.db.stateObjectsDestruct[s.address]; destructed && !migrated {
 		return []byte{}
 	}
 
-	// If no live objects are available, attempt to use snapshots
+	// Snapshots are keyed by account address. A migrated account inherits the
+	// storage trie, so its address may have incomplete snapshot storage.
+	useSnapshot := s.db.snap != nil && !migrated
 	var (
 		enc []byte
 		err error
 	)
-	if s.db.snap != nil {
+	if useSnapshot {
 		if metrics.EnabledExpensive {
 			defer func(start time.Time) { s.db.SnapshotStorageReads += time.Since(start) }(time.Now())
 		}
 		enc, err = s.db.snap.Storage(s.addrHash, crypto.Keccak256Hash(key[:]))
 	}
 	// If the snapshot is unavailable or reading from it fails, load from the database.
-	if s.db.snap == nil || err != nil {
+	if !useSnapshot || err != nil {
 		if metrics.EnabledExpensive {
 			defer func(start time.Time) { s.db.StorageReads += time.Since(start) }(time.Now())
 		}
@@ -255,12 +267,19 @@ func (s *stateObject) GetCommittedState(db Database, key []byte) []byte {
 			return []byte{}
 		}
 		enc, err = tr.TryGet(key[:])
+		if migrated && err != nil {
+			s.setError(err)
+			return []byte{}
+		}
 	}
 	value := make([]byte, 0)
 	if len(enc) > 0 {
 		_, content, _, err := rlp.Split(enc)
 		if err != nil {
 			s.setError(err)
+			if migrated {
+				return []byte{}
+			}
 		}
 		value = content
 	}
@@ -489,6 +508,8 @@ func (s *stateObject) deepCopy(db *StateDB) *stateObject {
 	stateObject.suicided = s.suicided
 	stateObject.dirtyCode = s.dirtyCode
 	stateObject.deleted = s.deleted
+	stateObject.storageMigrated = s.storageMigrated
+	stateObject.storageOverridden = s.storageOverridden
 	return stateObject
 }
 

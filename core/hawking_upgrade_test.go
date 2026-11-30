@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"math/big"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/core/rawdb"
 	"github.com/PlatONnetwork/PlatON-Go/core/snapshotdb"
 	"github.com/PlatONnetwork/PlatON-Go/core/state"
+	"github.com/PlatONnetwork/PlatON-Go/core/state/snapshot"
 	"github.com/PlatONnetwork/PlatON-Go/core/types"
 	"github.com/PlatONnetwork/PlatON-Go/core/vm"
 	"github.com/PlatONnetwork/PlatON-Go/crypto"
@@ -21,6 +23,81 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/x/plugin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestHawkingMigratedStorageExecution(t *testing.T) {
+	disk := rawdb.NewMemoryDatabase()
+	defer disk.Close()
+	db := state.NewDatabase(disk)
+	snaps, err := snapshot.New(snapshot.Config{CacheSize: 1}, disk, db.TrieDB(), types.EmptyRootHash)
+	require.NoError(t, err)
+	open := func(root common.Hash, tree *snapshot.Tree) *state.StateDB {
+		s, err := state.New(root, db, tree)
+		require.NoError(t, err)
+		return s
+	}
+	commit := func(s *state.StateDB) common.Hash {
+		require.NoError(t, s.UpdateSnaps())
+		root, err := s.Commit(true)
+		require.NoError(t, err)
+		require.NoError(t, db.TrieDB().Commit(root, false, false))
+		return root
+	}
+	config := &params.ChainConfig{
+		ChainID: big.NewInt(1337), PIP7ChainID: params.PrivatePIP7ChainID,
+		GenesisVersion: params.FORKVERSION_1_5_0, HawkingBlock: big.NewInt(10),
+	}
+	from, to, sender := common.Address{1}, common.Address{2}, common.Address{3}
+	key, value := common.Hash{}, common.HexToHash("0x1234")
+	// Read slot zero, write the same value to slot one, and return it.
+	code := []byte{
+		byte(vm.PUSH1), 0, byte(vm.SLOAD), byte(vm.DUP1), byte(vm.PUSH1), 1, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	before := open(types.EmptyRootHash, snaps)
+	before.SetNonce(from, 1)
+	before.SetCode(from, code)
+	before.SetState(from, key.Bytes(), value.Bytes())
+	before.SetBalance(sender, big.NewInt(1000000))
+	governance := gov.NewGovDB(nil)
+	require.NoError(t, governance.AddActiveVersion(config.GenesisVersion, 0, before))
+
+	migration := open(commit(before), snaps)
+	migration.CreateAccount(to)
+	migration.SetNonce(to, 1)
+	migration.MigrateStorage(from, to)
+	migration.SetCode(to, code)
+	migration.Suicide(from)
+	migratedRoot := commit(migration)
+
+	execute := func(s *state.StateDB, number int64, want common.Hash) common.Hash {
+		t.Helper()
+		const gas = 150000
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		blockContext := vm.BlockContext{
+			CanTransfer: CanTransfer, Transfer: Transfer, BlockNumber: big.NewInt(number),
+			GasLimit: gas, BaseFee: new(big.Int), Ctx: ctx,
+		}
+		evm := vm.NewEVM(blockContext, vm.TxContext{}, nil, s, config, vm.Config{NoBaseFee: true, VmTimeoutDuration: 30_000})
+		msg := types.NewMessage(sender, &to, 0, common.Big0, gas, common.Big0, common.Big0, common.Big0, nil, nil, true)
+		result, err := ApplyMessage(evm, msg, new(GasPool).AddGas(gas))
+		require.NoError(t, err)
+		require.NoError(t, result.Err)
+		require.Same(t, ctx, evm.Context.Ctx)
+		require.Equal(t, want.Bytes(), result.Return())
+		return s.IntermediateRoot(true)
+	}
+	legacyRoot := execute(open(migratedRoot, snaps), 9, common.Hash{})
+	// Recorded by replaying this pre-fork transaction with the original StateDB.
+	require.Equal(t, common.HexToHash("0x83482a8f5788ec252e1a46c7c6aab7726b4fe5120ac22bf3f4c1fa0125e113a4"), legacyRoot)
+	activeRoot := execute(open(migratedRoot, snaps), 10, value)
+	require.NotEqual(t, legacyRoot, activeRoot)
+	require.Equal(t, activeRoot, execute(open(migratedRoot, nil), 10, value))
+
+	governanceState := open(migratedRoot, snaps)
+	require.NoError(t, governance.AddActiveVersion(params.FORKVERSION_1_6_0, 9, governanceState))
+	execute(governanceState, 9, value)
+}
 
 func TestHawkingWithdrawalBody(t *testing.T) {
 	engine := consensus.NewFaker()

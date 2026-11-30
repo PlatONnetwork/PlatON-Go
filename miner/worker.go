@@ -1091,9 +1091,11 @@ func (w *worker) commit(env *environment, interval func(), update bool, start ti
 	}
 
 	block, err := w.engine.Finalize(w.chain, env.header, env.state, env.txs, env.receipts, nil)
-
 	if err != nil {
 		return err
+	}
+	if err := env.state.ExecutionError(); err != nil {
+		return fmt.Errorf("cannot assemble block state: %w", err)
 	}
 	if update {
 		w.updateSnapshot(env)

@@ -89,7 +89,9 @@ var (
 
 	// ErrNotConstructed is returned if the callers want to iterate the snapshot
 	// while the generation is not finished yet.
-	ErrNotConstructed = errors.New("snapshot is not constructed")
+	ErrNotConstructed          = errors.New("snapshot is not constructed")
+	ErrSnapshotStoragePending  = errors.New("snapshot storage requires repair")
+	ErrMigratedStorageMismatch = errors.New("migrated snapshot storage does not match its trie root")
 
 	// errSnapshotCycle is returned if a snapshot is attempted to be inserted
 	// that forms a cycle in the snapshot tree.
@@ -259,10 +261,8 @@ func (t *Tree) Disable() {
 		switch layer := layer.(type) {
 		case *diskLayer:
 			// If the base layer is generating, abort it
-			if layer.genAbort != nil {
-				abort := make(chan *generatorStats)
-				layer.genAbort <- abort
-				<-abort
+			if _, err := layer.stopGeneration(); err != nil {
+				log.Warn("Failed to stop snapshot generation", "err", err)
 			}
 			// Layer should be inactive now, mark it as stale
 			layer.lock.Lock()
@@ -341,6 +341,12 @@ func (t *Tree) Snapshots(root common.Hash, limits int, nodisk bool) []Snapshot {
 // Update adds a new snapshot into the tree, if that can be linked to an existing
 // old parent. It is disallowed to insert a disk layer (the origin of all).
 func (t *Tree) Update(blockRoot common.Hash, parentRoot common.Hash, destructs map[common.Hash]struct{}, accounts map[common.Hash][]byte, storage map[common.Hash]map[common.Hash][]byte) error {
+	return t.UpdateWithStorageRepairs(blockRoot, parentRoot, destructs, accounts, storage, nil)
+}
+
+// UpdateWithStorageRepairs records accounts whose inherited storage needs to be
+// materialized by the snapshot generator when the diff reaches disk.
+func (t *Tree) UpdateWithStorageRepairs(blockRoot common.Hash, parentRoot common.Hash, destructs map[common.Hash]struct{}, accounts map[common.Hash][]byte, storage map[common.Hash]map[common.Hash][]byte, repairs map[common.Hash]struct{}) error {
 	// Reject noop updates to avoid self-loops in the snapshot tree. This is a
 	// special case that can only happen for Clique networks where empty blocks
 	// don't modify the state (0 block subsidy).
@@ -356,6 +362,7 @@ func (t *Tree) Update(blockRoot common.Hash, parentRoot common.Hash, destructs m
 		return fmt.Errorf("parent [%#x] snapshot missing", parentRoot)
 	}
 	snap := parent.(snapshot).Update(blockRoot, destructs, accounts, storage)
+	snap.storageRepairs = repairs
 
 	// Save the new snapshot for later
 	t.lock.Lock()
@@ -380,8 +387,11 @@ func (t *Tree) Update(blockRoot common.Hash, parentRoot common.Hash, destructs m
 // survival is only known *after* capping, we need to omit it from the count if
 // we want to ensure that *at least* the requested number of diff layers remain.
 func (t *Tree) Cap(root common.Hash, layers int) error {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
 	// Retrieve the head snapshot to cap from
-	snap := t.Snapshot(root)
+	snap := t.layers[root]
 	if snap == nil {
 		return fmt.Errorf("snapshot [%#x] missing", root)
 	}
@@ -396,24 +406,25 @@ func (t *Tree) Cap(root common.Hash, layers int) error {
 	}
 	diff.origin.lock.RUnlock()
 
-	// Run the internal capping and discard all stale layers
-	t.lock.Lock()
-	defer t.lock.Unlock()
-
 	// Flattening the bottom-most diff layer requires special casing since there's
 	// no child to rewire to the grandparent. In that case we can fake a temporary
 	// child for the capping and then remove it.
 	if layers == 0 {
+		// Stop the generator before flattening, which invalidates older layers.
+		stats, err := diff.origin.stopGeneration()
+		if err != nil {
+			return err
+		}
 		// If full commit was requested, flatten the diffs and merge onto disk
 		diff.lock.RLock()
-		base := diffToDisk(diff.flatten().(*diffLayer))
+		base := diffToDisk(diff.flatten().(*diffLayer), t.config.NoBuild, stats)
 		diff.lock.RUnlock()
 
 		// Replace the entire snapshot tree with the flat base
 		t.layers = map[common.Hash]snapshot{base.root: base}
 		return nil
 	}
-	persisted := t.cap(diff, layers)
+	persisted, err := t.cap(diff, layers)
 
 	// Remove any layer that is stale or links into a stale layer
 	children := make(map[common.Hash][]common.Hash)
@@ -449,7 +460,7 @@ func (t *Tree) Cap(root common.Hash, layers int) error {
 		}
 		rebloom(persisted.root)
 	}
-	return nil
+	return err
 }
 
 // cap traverses downwards the diff tree until the number of allowed layers are
@@ -463,7 +474,7 @@ func (t *Tree) Cap(root common.Hash, layers int) error {
 // which may or may not overflow and cascade to disk. Since this last layer's
 // survival is only known *after* capping, we need to omit it from the count if
 // we want to ensure that *at least* the requested number of diff layers remain.
-func (t *Tree) cap(diff *diffLayer, layers int) *diskLayer {
+func (t *Tree) cap(diff *diffLayer, layers int) (*diskLayer, error) {
 	// Dive until we run out of layers or reach the persistent database
 	for i := 0; i < layers-1; i++ {
 		// If we still have diff layers below, continue down
@@ -471,14 +482,14 @@ func (t *Tree) cap(diff *diffLayer, layers int) *diskLayer {
 			diff = parent
 		} else {
 			// Diff stack too shallow, return without modifications
-			return nil
+			return nil, nil
 		}
 	}
 	// We're out of layers, flatten anything below, stopping if it's the disk or if
 	// the memory limit is not yet exceeded.
 	switch parent := diff.parent.(type) {
 	case *diskLayer:
-		return nil
+		return nil, nil
 
 	case *diffLayer:
 		// Hold the write lock until the flattened parent is linked correctly.
@@ -497,13 +508,14 @@ func (t *Tree) cap(diff *diffLayer, layers int) *diskLayer {
 			t.onFlatten()
 		}
 		diff.parent = flattened
-		if flattened.memory < aggregatorMemoryLimit {
-			// Accumulator layer is smaller than the limit, so we can abort, unless
-			// there's a snapshot being generated currently. In that case, the trie
-			// will move from underneath the generator so we **must** merge all the
-			// partial data down into the snapshot and restart the generation.
-			if flattened.parent.(*diskLayer).genAbort == nil {
-				return nil
+		if flattened.memory < aggregatorMemoryLimit && len(flattened.storageRepairs) == 0 {
+			// Keep generators within the retained trie history while they work.
+			base := flattened.parent.(*diskLayer)
+			base.lock.RLock()
+			advance := !t.config.NoBuild && ((base.genMarker != nil && base.genPending != nil) || len(base.storageRepairs) != 0)
+			base.lock.RUnlock()
+			if !advance {
+				return nil, nil
 			}
 		}
 	default:
@@ -511,14 +523,18 @@ func (t *Tree) cap(diff *diffLayer, layers int) *diskLayer {
 	}
 	// If the bottom-most layer is larger than our memory cap, persist to disk
 	bottom := diff.parent.(*diffLayer)
+	stats, err := bottom.parent.(*diskLayer).stopGeneration()
+	if err != nil {
+		return nil, err
+	}
 
 	bottom.lock.RLock()
-	base := diffToDisk(bottom)
+	base := diffToDisk(bottom, t.config.NoBuild, stats)
 	bottom.lock.RUnlock()
 
 	t.layers[base.root] = base
 	diff.parent = base
-	return base
+	return base, nil
 }
 
 // diffToDisk merges a bottom-most diff into the persistent disk layer underneath
@@ -526,18 +542,11 @@ func (t *Tree) cap(diff *diffLayer, layers int) *diskLayer {
 //
 // The disk layer persistence should be operated in an atomic way. All updates should
 // be discarded if the whole transition if not finished.
-func diffToDisk(bottom *diffLayer) *diskLayer {
+func diffToDisk(bottom *diffLayer, noBuild bool, stats *generatorStats) *diskLayer {
 	var (
 		base  = bottom.parent.(*diskLayer)
 		batch = base.diskdb.NewBatch()
-		stats *generatorStats
 	)
-	// If the disk layer is running a snapshot generator, abort it
-	if base.genAbort != nil {
-		abort := make(chan *generatorStats)
-		base.genAbort <- abort
-		stats = <-abort
-	}
 	// Put the deletion in the batch writer, flush all updates in the final step.
 	rawdb.DeleteSnapshotRoot(batch)
 
@@ -547,6 +556,25 @@ func diffToDisk(bottom *diffLayer) *diskLayer {
 		panic("parent disk layer is stale") // we've committed into the same base from two children, boo
 	}
 	base.stale = true
+	repairs := make(map[common.Hash]struct{}, len(base.storageRepairs)+len(bottom.storageRepairs))
+	for hash := range base.storageRepairs {
+		if _, destroyed := bottom.destructSet[hash]; !destroyed {
+			repairs[hash] = struct{}{}
+		}
+	}
+	for hash := range bottom.storageRepairs {
+		repairs[hash] = struct{}{}
+	}
+	// Diffs update slots on both sides of the checkpoint. A reset invalidates
+	// the checkpoint even if this address has another repair in the new layer.
+	var repairMarker []byte
+	if len(base.repairMarker) == 2*common.HashLength {
+		account := common.BytesToHash(base.repairMarker[:common.HashLength])
+		_, reset := bottom.destructSet[account]
+		if _, pending := repairs[account]; pending && !reset {
+			repairMarker = base.repairMarker
+		}
+	}
 	base.lock.Unlock()
 
 	// Destroy all the destructed accounts from the database
@@ -632,7 +660,7 @@ func diffToDisk(bottom *diffLayer) *diskLayer {
 	rawdb.WriteSnapshotRoot(batch, bottom.root)
 
 	// Write out the generator progress marker and report
-	journalProgress(batch, base.genMarker, stats)
+	journalProgress(batch, base.genMarker, stats, repairs, repairMarker)
 
 	// Flush all the updates in the single db operation. Ensure the
 	// disk layer transition is atomic.
@@ -642,22 +670,21 @@ func diffToDisk(bottom *diffLayer) *diskLayer {
 	//TODO: 临时改为Error级，方便升级时判断快照是否已经生成
 	log.Error("Journalled disk layer", "root", bottom.root, "complete", base.genMarker == nil)
 	res := &diskLayer{
-		root:       bottom.root,
-		cache:      base.cache,
-		diskdb:     base.diskdb,
-		triedb:     base.triedb,
-		genMarker:  base.genMarker,
-		genPending: base.genPending,
+		root:           bottom.root,
+		cache:          base.cache,
+		diskdb:         base.diskdb,
+		triedb:         base.triedb,
+		genMarker:      base.genMarker,
+		storageRepairs: repairs,
+		repairMarker:   repairMarker,
 	}
 	// If snapshot generation hasn't finished yet, port over all the starts and
 	// continue where the previous round left off.
 	//
-	// Note, the `base.genAbort` comparison is not used normally, it's checked
+	// Note, the `base.genPending` comparison is not used normally, it's checked
 	// to allow the tests to play with the marker without triggering this path.
-	if base.genMarker != nil && base.genAbort != nil {
-		res.genMarker = base.genMarker
-		res.genAbort = make(chan chan *generatorStats)
-		go res.generate(stats)
+	if !noBuild && ((base.genMarker != nil && base.genPending != nil) || len(repairs) != 0) {
+		res.startGeneration(stats)
 	}
 	return res
 }
@@ -719,10 +746,8 @@ func (t *Tree) Rebuild(root common.Hash) {
 		switch layer := layer.(type) {
 		case *diskLayer:
 			// If the base layer is generating, abort it and save
-			if layer.genAbort != nil {
-				abort := make(chan *generatorStats)
-				layer.genAbort <- abort
-				<-abort
+			if _, err := layer.stopGeneration(); err != nil {
+				log.Warn("Failed to stop snapshot generation", "err", err)
 			}
 			// Layer should be inactive now, mark it as stale
 			layer.lock.Lock()
@@ -760,8 +785,7 @@ func (t *Tree) AccountIterator(root common.Hash, seek common.Hash) (AccountItera
 	return newFastAccountIterator(t, root, seek)
 }
 
-// StorageIterator creates a new storage iterator for the specified root hash and
-// account. The iterator will be move to the specific start position.
+// StorageIterator iterates the flat snapshot storage for the specified account.
 func (t *Tree) StorageIterator(root common.Hash, account common.Hash, seek common.Hash) (StorageIterator, error) {
 	ok, err := t.generating()
 	if err != nil {
@@ -769,6 +793,66 @@ func (t *Tree) StorageIterator(root common.Hash, account common.Hash, seek commo
 	}
 	if ok {
 		return nil, ErrNotConstructed
+	}
+	if t.storageRepairPending(root, account) {
+		return nil, ErrSnapshotStoragePending
+	}
+	return newFastStorageIterator(t, root, account, seek)
+}
+
+func (t *Tree) storageRepairPending(root, account common.Hash) bool {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
+	for layer := t.layers[root]; layer != nil; layer = layer.Parent() {
+		switch layer := layer.(type) {
+		case *diffLayer:
+			if _, pending := layer.storageRepairs[account]; pending {
+				return true
+			}
+			if _, reset := layer.destructSet[account]; reset {
+				return false
+			}
+		case *diskLayer:
+			layer.lock.RLock()
+			_, pending := layer.storageRepairs[account]
+			layer.lock.RUnlock()
+			return pending
+		}
+	}
+	return false
+}
+
+// StorageRangeIterator serves the full storage range committed to by the state root.
+// Migrated accounts can inherit trie slots absent from the flat snapshot.
+func (t *Tree) StorageRangeIterator(root common.Hash, account common.Hash, seek common.Hash) (StorageIterator, error) {
+	ok, err := t.generating()
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		return nil, ErrNotConstructed
+	}
+	snap := t.Snapshot(root)
+	if snap == nil {
+		return nil, fmt.Errorf("unknown snapshot: %x", root)
+	}
+	blob, err := snap.AccountRLP(account)
+	if err != nil {
+		return nil, err
+	}
+	if len(blob) != 0 {
+		var data Account
+		if err := rlp.DecodeBytes(blob, &data); err != nil {
+			return nil, err
+		}
+		// A migrated account can have inherited slots absent from the flat layers.
+		if data.hasMigratedStorage(account) {
+			storage, err := trie.New(trie.StorageTrieID(root, account, common.BytesToHash(data.Root)), t.triedb)
+			if err != nil {
+				return nil, err
+			}
+			return &trieStorageIterator{trie.NewIterator(storage.NodeIterator(seek[:]))}, nil
+		}
 	}
 	return newFastStorageIterator(t, root, account, seek)
 }

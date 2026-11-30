@@ -117,7 +117,11 @@ func (v *BlockValidator) ValidateState(block *types.Block, statedb *state.StateD
 	}
 	// Validate the state root against the received state root and throw
 	// an error if they don't match.
-	if root := statedb.IntermediateRoot(true); header.Root != root {
+	root := statedb.IntermediateRoot(true)
+	if err := statedb.ExecutionError(); err != nil {
+		return fmt.Errorf("cannot validate state: %w", err)
+	}
+	if header.Root != root {
 		return fmt.Errorf("invalid merkle root (remote: %x local: %x)", header.Root, root)
 	}
 	return nil
