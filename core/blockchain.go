@@ -33,6 +33,7 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/rlp"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/common/hawkingaudit"
 	"github.com/PlatONnetwork/PlatON-Go/common/mclock"
 	"github.com/PlatONnetwork/PlatON-Go/common/prque"
 	"github.com/PlatONnetwork/PlatON-Go/consensus"
@@ -207,6 +208,9 @@ type BlockChain struct {
 	triedb     *trie.Database                   // The database handler for maintaining trie nodes.
 	stateCache state.Database                   // State database to reuse between imports (contains state cache)
 
+	accountingAudit   *accountingAudit
+	accountingAuditWG sync.WaitGroup
+
 	// txLookupLimit is the maximum number of blocks from head whose tx indices
 	// are reserved:
 	//  * 0:   means no limit and regenerate any missing indexes
@@ -306,6 +310,7 @@ func NewBlockChain(db ethdb.Database, cacheConfig *CacheConfig, genesis *Genesis
 		engine:         engine,
 		vmConfig:       vmConfig,
 	}
+	bc.accountingAudit = newAccountingAudit(db, hawkingaudit.ReportPath)
 	bc.stateCache = state.NewDatabaseWithNodeDB(bc.db, bc.triedb)
 
 	bc.SetValidator(NewBlockValidator(chainConfig, bc, engine))
@@ -464,6 +469,11 @@ func NewBlockChain(db ethdb.Database, cacheConfig *CacheConfig, genesis *Genesis
 		//eth.blockchain.SetHead(compat.RewindTo)
 		rawdb.WriteChainConfig(db, genesisHash, chainConfig)
 	}
+	bc.accountingAuditWG.Add(1)
+	go func() {
+		defer bc.accountingAuditWG.Done()
+		bc.accountingAudit.run(bc.quit, func() uint64 { return bc.CurrentBlock().NumberU64() }, auditRetryDelay)
+	}()
 	return bc, nil
 }
 
@@ -881,13 +891,8 @@ func (bc *BlockChain) getBlock(hash common.Hash, number uint64) *types.Block {
 	return block
 }
 
-// stop stops the blockchain service. If any imports are currently in progress
-// it will abort them using the procInterrupt. This method stops all running
-// goroutines, but does not do all the post-stop work of persisting data.
-// OBS! It is generally recommended to use the Stop method!
-// This method has been exposed to allow tests to stop the blockchain while simulating
-// a crash.
-func (bc *BlockChain) stopWithoutSaving() {
+// stopWorkers cancels imports and exports and waits for the chain workers.
+func (bc *BlockChain) stopWorkers() {
 	if !atomic.CompareAndSwapInt32(&bc.running, 0, 1) {
 		return
 	}
@@ -912,10 +917,16 @@ func (bc *BlockChain) stopWithoutSaving() {
 	bc.wg.Wait()
 }
 
+// stopWithoutSaving stops all workers for tests that simulate a crash.
+func (bc *BlockChain) stopWithoutSaving() {
+	bc.stopWorkers()
+	bc.accountingAuditWG.Wait()
+}
+
 // Stop stops the blockchain service. If any imports are currently in progress
 // it will abort them using the procInterrupt.
 func (bc *BlockChain) Stop() {
-	bc.stopWithoutSaving()
+	bc.stopWorkers()
 
 	// Ensure that the entirety of the state snapshot is journalled to disk.
 	var snapBase common.Hash
@@ -968,6 +979,9 @@ func (bc *BlockChain) Stop() {
 	if bc.cacheConfig.TrieCleanJournal != "" {
 		bc.triedb.SaveCache(bc.cacheConfig.TrieCleanJournal)
 	}
+	// Finish any in-flight export before the database closes. Pending blocks
+	// stay in the queue for the next startup.
+	bc.accountingAuditWG.Wait()
 	log.Info("Blockchain stopped")
 }
 
@@ -1019,6 +1033,9 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 	)
 	// Do a sanity check that the provided chain is actually ordered and linked
 	for i := 0; i < len(blockChain); i++ {
+		if err := blockChain[i].ValidateWithdrawals(); err != nil {
+			return i, err
+		}
 		if i != 0 {
 			if blockChain[i].NumberU64() != blockChain[i-1].NumberU64()+1 || blockChain[i].ParentHash() != blockChain[i-1].Hash() {
 				log.Error("Non contiguous receipt insert", "number", blockChain[i].Number(), "hash", blockChain[i].Hash(), "parent", blockChain[i].ParentHash(),
@@ -1285,6 +1302,9 @@ func (bc *BlockChain) WriteBlockWithoutState(block *types.Block) (err error) {
 	if bc.insertStopped() {
 		return errInsertionInterrupted
 	}
+	if err := block.ValidateWithdrawals(); err != nil {
+		return err
+	}
 
 	rawdb.WriteBlock(bc.db, block)
 
@@ -1306,6 +1326,15 @@ func (bc *BlockChain) WriteBlockWithState(block *types.Block, receipts []*types.
 func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.Receipt, logs []*types.Log, state *state.StateDB, emitHeadEvent bool, cbftBridgeUpdateChainState func()) (status WriteStatus, err error) {
 	if bc.insertStopped() {
 		return NonStatTy, errInsertionInterrupted
+	}
+	// The miner can supply cached execution results directly.
+	if err := block.ValidateWithdrawals(); err != nil {
+		return NonStatTy, err
+	}
+	if block.Withdrawals() != nil {
+		if err := validateWithdrawalFork(block.Header(), block.Withdrawals(), bc.chainConfig, state); err != nil {
+			return NonStatTy, err
+		}
 	}
 
 	// Update consensus state to wal
@@ -1458,6 +1487,16 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	rawdb.WritePreimages(batch, state.Preimages())
 
 	status = CanonStatTy
+	auditQueued := false
+	if bc.accountingAudit != nil {
+		if observations := state.AccountingAuditObservations(block.NumberU64()); len(observations) > 0 {
+			if err := bc.accountingAudit.stage(batch, block, observations); err != nil {
+				log.Error("Failed to queue Hawking accounting audit", "block", block.NumberU64(), "hash", block.Hash(), "err", err)
+			} else {
+				auditQueued = true
+			}
+		}
+	}
 	if err := batch.Write(); err != nil {
 		return NonStatTy, err
 	}
@@ -1466,6 +1505,9 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	// Set new head.
 	if status == CanonStatTy {
 		bc.writeHeadBlock(block)
+		if auditQueued {
+			bc.accountingAudit.notify()
+		}
 
 		// parse block and retrieves txs
 		//receipts := bc.GetReceiptsByHash(block.Hash())

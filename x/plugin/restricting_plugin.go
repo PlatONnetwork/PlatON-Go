@@ -25,6 +25,7 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/params"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/common/hawkingaudit"
 	"github.com/PlatONnetwork/PlatON-Go/common/hexutil"
 	"github.com/PlatONnetwork/PlatON-Go/common/vm"
 	"github.com/PlatONnetwork/PlatON-Go/core/snapshotdb"
@@ -410,6 +411,7 @@ func (rp *RestrictingPlugin) ReturnLockFunds(account common.Address, amount *big
 		return restricting.ErrStakingAmountInvalid
 	}
 
+	before := unscheduledRestrictingPrincipal(state, &restrictInfo)
 	rp.transferAmount(state, vm.StakingContractAddr, vm.RestrictingContractAddr, amount)
 	if restrictInfo.NeedRelease.Cmp(common.Big0) > 0 {
 		if restrictInfo.NeedRelease.Cmp(amount) >= 0 {
@@ -423,6 +425,7 @@ func (rp *RestrictingPlugin) ReturnLockFunds(account common.Address, amount *big
 		}
 	}
 	restrictInfo.AdvanceAmount.Sub(restrictInfo.AdvanceAmount, amount)
+	auditRestrictingPrincipal(state, account, "return_lock_funds", &restrictInfo, before)
 	// save restricting account info
 	if restrictInfo.AdvanceAmount.Cmp(common.Big0) == 0 &&
 		len(restrictInfo.ReleaseList) == 0 && restrictInfo.CachePlanAmount.Cmp(common.Big0) == 0 {
@@ -561,6 +564,7 @@ func (rp *RestrictingPlugin) releaseRestricting(epoch uint64, state xcom.StateDB
 		releaseAmountKey, releaseAmount := rp.getReleaseAmount(state, epoch, account)
 		rp.log.Debug("Call releaseRestricting: begin to release record", "index", index, "account", account,
 			"restrictInfo", restrictInfo, "releaseAmount", releaseAmount)
+		before := unscheduledRestrictingPrincipal(state, &restrictInfo)
 
 		//if NeedRelease>0,CachePlanAmount = AdvanceAmount
 		if restrictInfo.NeedRelease.Cmp(common.Big0) > 0 {
@@ -587,6 +591,7 @@ func (rp *RestrictingPlugin) releaseRestricting(epoch uint64, state xcom.StateDB
 		// In general, the first epoch is released first.
 		// info.ReleaseList = info.ReleaseList[1:]
 		restrictInfo.RemoveEpoch(epoch)
+		auditRestrictingPrincipal(state, account, "release_restricting", &restrictInfo, before)
 
 		if restrictInfo.CachePlanAmount.Cmp(common.Big0) == 0 {
 			if restrictInfo.NeedRelease.Cmp(common.Big0) == 0 || len(restrictInfo.ReleaseList) == 0 {
@@ -604,6 +609,32 @@ func (rp *RestrictingPlugin) releaseRestricting(epoch uint64, state xcom.StateDB
 	state.SetState(vm.RestrictingContractAddr, releaseEpochKey, []byte{})
 	rp.log.Info("Call releaseRestricting finish", "epoch", epoch, "records", numbers)
 	return nil
+}
+
+func unscheduledRestrictingPrincipal(state xcom.StateDB, info *restricting.RestrictingInfo) *big.Int {
+	if !hawkingaudit.Enabled(state) || len(info.ReleaseList) != 0 || info.NeedRelease.Sign() != 0 ||
+		info.CachePlanAmount.Cmp(info.AdvanceAmount) <= 0 {
+		return nil
+	}
+	return new(big.Int).Sub(info.CachePlanAmount, info.AdvanceAmount)
+}
+
+func auditRestrictingPrincipal(state xcom.StateDB, account common.Address, operation string, info *restricting.RestrictingInfo, before *big.Int) {
+	free := unscheduledRestrictingPrincipal(state, info)
+	if free == nil {
+		return
+	}
+	increase := new(big.Int).Set(free)
+	if before != nil {
+		increase.Sub(increase, before)
+	}
+	if increase.Sign() > 0 {
+		hawkingaudit.Record(state, hawkingaudit.Event{
+			Kind: "restricting_principal_without_schedule", Operation: operation,
+			Account: account.Hex(), Contract: vm.RestrictingContractAddr.Hex(),
+			Amount: free.String(), Discrepancy: increase.String(),
+		})
+	}
 }
 
 func (rp *RestrictingPlugin) getRestrictingInfoToReturn(account common.Address, state xcom.StateDB) (*restricting.Result, *common.BizError) {

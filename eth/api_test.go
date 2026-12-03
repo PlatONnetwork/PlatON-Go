@@ -19,16 +19,110 @@ package eth
 import (
 	"bytes"
 	"fmt"
+	"hash/fnv"
 	"math/big"
+	"os"
 	"sort"
 	"testing"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/common/hexutil"
+	"github.com/PlatONnetwork/PlatON-Go/consensus"
+	"github.com/PlatONnetwork/PlatON-Go/core"
 	"github.com/PlatONnetwork/PlatON-Go/core/rawdb"
 	"github.com/PlatONnetwork/PlatON-Go/core/state"
+	"github.com/PlatONnetwork/PlatON-Go/core/vm"
 	"github.com/PlatONnetwork/PlatON-Go/crypto"
+	"github.com/PlatONnetwork/PlatON-Go/eth/ethconfig"
+	"github.com/PlatONnetwork/PlatON-Go/internal/ethapi"
+	"github.com/PlatONnetwork/PlatON-Go/params"
+	"github.com/PlatONnetwork/PlatON-Go/rlp"
+	"github.com/PlatONnetwork/PlatON-Go/rpc"
 	"github.com/PlatONnetwork/PlatON-Go/trie"
 )
+
+func TestWasmCallUsesNodeEngine(t *testing.T) {
+	code, err := os.ReadFile("../core/vm/testdata/contract_hello.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	params.GetEc(params.DefaultUnitTestNet)
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	sender, contract := common.Address{1}, common.Address{2}
+	genesis := &core.Genesis{
+		Config:  params.TestChainConfig,
+		BaseFee: big.NewInt(params.InitialBaseFee),
+		Alloc: core.GenesisAlloc{
+			sender:   {Balance: big.NewInt(params.LAT)},
+			contract: {Code: code, Balance: new(big.Int)},
+		},
+	}
+	block := genesis.MustCommit(db)
+	engine := consensus.NewFakerWithDataBase(db, block)
+	chain, err := core.NewBlockChain(db, nil, genesis, nil, engine, vm.Config{WasmType: vm.Wagon}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chain.Stop()
+	engine.InsertChain(chain.CurrentBlock())
+	blocks, _ := core.GenerateChain(genesis.Config, block, engine, db, 1, nil)
+	if _, err := chain.InsertChain(blocks); err != nil {
+		t.Fatal(err)
+	}
+	config := ethconfig.Defaults
+	backend := &EthAPIBackend{eth: &Ethereum{blockchain: chain, config: &config}}
+	server := rpc.NewServer()
+	defer server.Stop()
+	if err := server.RegisterName("platon", ethapi.NewBlockChainAPI(backend)); err != nil {
+		t.Fatal(err)
+	}
+	client := rpc.DialInProc(server)
+	defer client.Close()
+
+	callData := func(method string, params ...interface{}) *hexutil.Bytes {
+		t.Helper()
+		selector := fnv.New64()
+		selector.Write([]byte(method))
+		encoded, err := rlp.EncodeToBytes(append([]interface{}{selector.Sum64()}, params...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := hexutil.Bytes(encoded)
+		return &data
+	}
+	read := ethapi.TransactionArgs{From: &sender, To: &contract, Data: callData("get_vector_size")}
+	write := ethapi.TransactionArgs{
+		From: &sender,
+		To:   &contract,
+		Data: callData("add_message", []interface{}{[]string{"head"}, "body", "end"}),
+	}
+	for _, number := range []rpc.BlockNumber{rpc.LatestBlockNumber, 0} {
+		var initial, simulated, after hexutil.Bytes
+		if err := client.Call(&initial, "platon_call", read, number); err != nil {
+			t.Fatalf("platon_call at %v: %v", number, err)
+		}
+		if err := client.Call(&simulated, "platon_call", write, number); err != nil {
+			t.Fatalf("simulated write at %v: %v", number, err)
+		}
+		if len(simulated) == 0 {
+			t.Fatalf("simulated write at %v did not return a message", number)
+		}
+		if err := client.Call(&after, "platon_call", read, number); err != nil {
+			t.Fatalf("platon_call after simulation at %v: %v", number, err)
+		}
+		if len(initial) == 0 || !bytes.Equal(after, initial) {
+			t.Fatalf("storage read at %v changed after simulation: before %x, after %x", number, initial, after)
+		}
+		var gas hexutil.Uint64
+		if err := client.Call(&gas, "platon_estimateGas", read, number); err != nil {
+			t.Fatalf("platon_estimateGas at %v: %v", number, err)
+		}
+		if uint64(gas) < params.TxGas {
+			t.Fatalf("platon_estimateGas at %v returned %d, want at least %d", number, gas, params.TxGas)
+		}
+	}
+}
 
 func accountRangeTest(t *testing.T, trie *state.Trie, statedb *state.StateDB, start common.Hash, requestedNum int, expectedNum int) state.IteratorDump {
 	result := statedb.IteratorDump(&state.DumpConfig{

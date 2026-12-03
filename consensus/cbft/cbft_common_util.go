@@ -83,6 +83,7 @@ func NewBlockWithSign(parent common.Hash, number uint64, node *TestCBFT) *types.
 		ParentHash:  parent,
 		Time:        uint64(time.Now().UnixNano() / 1e6),
 		Extra:       make([]byte, 97),
+		TxHash:      types.EmptyRootHash,
 		ReceiptHash: common.BytesToHash(hexutil.MustDecode("0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421")),
 		Root:        common.BytesToHash(hexutil.MustDecode("0x3a3fed92c98ca419be7d4a125c30a4e8b3424e46c607b9cc2b6dfa5a81cbef0d")),
 		Coinbase:    common.Address{},

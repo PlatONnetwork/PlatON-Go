@@ -10,10 +10,14 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/common"
 )
 
+const simulationWasmCacheSize = 16 // A compiled module retains its initialized memory.
+
 var (
-	DefaultWasmCacheSize = 1024
-	wasmCache, _         = NewWasmCache(DefaultWasmCacheSize)
-	DefaultWasmCacheDir  = "wasmcache"
+	DefaultWasmCacheSize   = 1024
+	wasmCache, _           = NewWasmCache(DefaultWasmCacheSize)
+	legacyWasmCache, _     = NewWasmCache(DefaultWasmCacheSize)
+	simulationWasmCache, _ = NewWasmCache(simulationWasmCacheSize)
+	DefaultWasmCacheDir    = "wasmcache"
 )
 
 type WasmLDBCache struct {
@@ -22,11 +26,20 @@ type WasmLDBCache struct {
 }
 
 type WasmModule struct {
-	Module *exec.CompiledModule
+	Module     *exec.CompiledModule
+	FrameBytes uint64 // Upper bound on one function frame in simulation.
 }
 
 func WasmCache() *WasmLDBCache {
 	return wasmCache
+}
+
+func LegacyWasmCache() *WasmLDBCache {
+	return legacyWasmCache
+}
+
+func SimulationWasmCache() *WasmLDBCache {
+	return simulationWasmCache
 }
 
 func NewWasmCache(size int) (*WasmLDBCache, error) {
@@ -52,14 +65,14 @@ func (w *WasmLDBCache) Purge() {
 }
 
 // Add adds a value to the cache.  Returns true if an eviction occurred.
-func (w *WasmLDBCache) Add(key common.Address, value *WasmModule) bool {
+func (w *WasmLDBCache) Add(key common.Hash, value *WasmModule) bool {
 	w.lock.Lock()
 	defer w.lock.Unlock()
 	return w.lru.Add(key, value)
 }
 
 // Get looks up a key's value from the cache.
-func (w *WasmLDBCache) Get(key common.Address) (*WasmModule, bool) {
+func (w *WasmLDBCache) Get(key common.Hash) (*WasmModule, bool) {
 	w.lock.Lock()
 	defer w.lock.Unlock()
 	value, ok := w.lru.Get(key)
@@ -71,7 +84,7 @@ func (w *WasmLDBCache) Get(key common.Address) (*WasmModule, bool) {
 
 // Check if a key is in the cache, without updating the recent-ness
 // or deleting it for being stale.
-func (w *WasmLDBCache) Contains(key common.Address) bool {
+func (w *WasmLDBCache) Contains(key common.Hash) bool {
 	w.lock.RLock()
 	defer w.lock.RUnlock()
 	return w.lru.Contains(key)
@@ -79,7 +92,7 @@ func (w *WasmLDBCache) Contains(key common.Address) bool {
 
 // Returns the key value (or undefined if not found) without updating
 // the "recently used"-ness of the key.
-func (w *WasmLDBCache) Peek(key common.Address) (*WasmModule, bool) {
+func (w *WasmLDBCache) Peek(key common.Hash) (*WasmModule, bool) {
 	w.lock.Lock()
 	defer w.lock.Unlock()
 	value, ok := w.lru.Peek(key)
@@ -89,7 +102,7 @@ func (w *WasmLDBCache) Peek(key common.Address) (*WasmModule, bool) {
 // ContainsOrAdd checks if a key is in the cache  without updating the
 // recent-ness or deleting it for being stale,  and if not, adds the value.
 // Returns whether found and whether an eviction occurred.
-func (w *WasmLDBCache) ContainsOrAdd(key common.Address, value *WasmModule) (ok, evict bool) {
+func (w *WasmLDBCache) ContainsOrAdd(key common.Hash, value *WasmModule) (ok, evict bool) {
 	w.lock.Lock()
 	defer w.lock.Unlock()
 
@@ -102,7 +115,7 @@ func (w *WasmLDBCache) ContainsOrAdd(key common.Address, value *WasmModule) (ok,
 }
 
 // Remove removes the provided key from the cache.
-func (w *WasmLDBCache) Remove(key common.Address) {
+func (w *WasmLDBCache) Remove(key common.Hash) {
 	w.lock.Lock()
 	w.lru.Remove(key)
 	w.lock.Unlock()
