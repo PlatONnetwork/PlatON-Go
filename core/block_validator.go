@@ -57,6 +57,10 @@ func NewBlockValidator(config *params.ChainConfig, blockchain *BlockChain, engin
 // header's transaction. The headers are assumed to be already
 // validated at this point.
 func (v *BlockValidator) ValidateBody(block *types.Block) error {
+	header := block.Header()
+	if err := header.ValidateWithdrawals(block.Withdrawals()); err != nil {
+		return err
+	}
 	// Check whether the block's known, and if not, that it's linkable
 	if v.bc.HasBlockAndState(block.Hash(), block.NumberU64()) {
 		return ErrKnownBlock
@@ -68,22 +72,33 @@ func (v *BlockValidator) ValidateBody(block *types.Block) error {
 	//	return consensus.ErrPrunedAncestor
 	//}
 	// Header validity is known at this point, check the transactions
-	header := block.Header()
 	if hash := types.DeriveSha(block.Transactions(), trie.NewStackTrie(nil)); hash != header.TxHash {
 		return fmt.Errorf("transaction root hash mismatch (header value %x, calculated %x)", header.TxHash, hash)
 	}
-	if header.WithdrawalsHash != nil {
-		if hash := types.DeriveSha(block.Withdrawals(), trie.NewStackTrie(nil)); hash != *header.WithdrawalsHash {
-			return fmt.Errorf("withdrawals root hash mismatch (header value %x, calculated %x)", *header.WithdrawalsHash, hash)
+	if header.WithdrawalsHash != nil || block.Withdrawals() != nil {
+		if hawking, certain := v.isHawkingEnabled(block); certain && !hawking {
+			return fmt.Errorf("withdrawals before hawking")
 		}
 	}
 	return nil
 }
 
-// ValidateState validates the various changes that happen after a state
-// transition, such as amount of used gas, the receipt roots and the state root
-// itself. ValidateState returns a database batch if the validation was a success
-// otherwise nil and an error is returned.
+// isHawkingEnabled reports whether Hawking (FORKVERSION_1_6_0) rules apply to block.
+// certain is false when parent block or parent state cannot be loaded.
+func (v *BlockValidator) isHawkingEnabled(block *types.Block) (enabled, certain bool) {
+	num := block.NumberU64()
+	if num == 0 {
+		return false, true
+	}
+	parent := v.bc.GetBlock(block.ParentHash(), num-1)
+	if parent == nil {
+		return false, false
+	}
+	return consensus.IsHawkingEnabled(v.config, block.Number(), parent.Header(), v.bc.StateAt)
+}
+
+// ValidateState validates the various changes that happen after a state transition,
+// such as amount of used gas, the receipt roots and the state root itself.
 func (v *BlockValidator) ValidateState(block *types.Block, statedb *state.StateDB, receipts types.Receipts, usedGas uint64) error {
 	header := block.Header()
 	if block.GasUsed() != usedGas {
@@ -102,7 +117,11 @@ func (v *BlockValidator) ValidateState(block *types.Block, statedb *state.StateD
 	}
 	// Validate the state root against the received state root and throw
 	// an error if they don't match.
-	if root := statedb.IntermediateRoot(true); header.Root != root {
+	root := statedb.IntermediateRoot(true)
+	if err := statedb.ExecutionError(); err != nil {
+		return fmt.Errorf("cannot validate state: %w", err)
+	}
+	if header.Root != root {
 		return fmt.Errorf("invalid merkle root (remote: %x local: %x)", header.Root, root)
 	}
 	return nil

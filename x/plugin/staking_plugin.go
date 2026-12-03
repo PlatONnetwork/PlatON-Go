@@ -29,6 +29,7 @@ import (
 	"sync"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/common/hawkingaudit"
 	"github.com/PlatONnetwork/PlatON-Go/common/hexutil"
 	"github.com/PlatONnetwork/PlatON-Go/common/math"
 	"github.com/PlatONnetwork/PlatON-Go/common/sort"
@@ -74,6 +75,8 @@ type StakingPlugin struct {
 var (
 	stakePlnOnce sync.Once
 	stk          *StakingPlugin
+
+	errCandidateSharesNotEnough = errors.New("the candidate shares is no enough")
 )
 
 const (
@@ -193,6 +196,11 @@ func (sk *StakingPlugin) BeginBlock(blockHash common.Hash, header *types.Header,
 				changed = true
 			}
 			if canOld.CurrentEpochDelegateReward.Cmp(common.Big0) > 0 {
+				hawkingaudit.RecordReward(state, hawkingaudit.RewardUpdate{
+					Node: v.NodeAddress, StakingBlock: v.StakingBlockNum,
+					Action: hawkingaudit.DiscardReward, Operation: "epoch_reward_reset",
+					Amount: canOld.CurrentEpochDelegateReward, Clears: true,
+				})
 				canOld.CleanCurrentEpochDelegateReward()
 				changed = true
 			}
@@ -743,6 +751,7 @@ func (sk *StakingPlugin) WithdrewStaking(state xcom.StateDB, blockHash common.Ha
 				"blockNumber", blockNumber.Uint64(), "blockHash", blockHash.Hex(), "nodeId", can.NodeId.String(), "err", err)
 			return err
 		}
+		auditCandidateReward(state, can, "unstake_candidate_removed", hawkingaudit.DiscardReward, false, true)
 	}
 
 	// sub the account staking Reference Count
@@ -972,6 +981,7 @@ func (sk *StakingPlugin) handleUnStake(state xcom.StateDB, blockNumber uint64, b
 			"nodeId", can.NodeId.String(), "err", err)
 		return err
 	}
+	auditCandidateReward(state, can, "unstake_candidate_removed", hawkingaudit.DiscardReward, false, true)
 
 	return nil
 }
@@ -1333,10 +1343,15 @@ func (sk *StakingPlugin) WithdrewDelegation(state xcom.StateDB, blockHash common
 			if can.Shares.Cmp(realSub) > 0 {
 				can.SubShares(realSub)
 			} else {
+				auditStakingShares(state, can, canAddr, delAddr, "withdraw_delegation", realSub)
 				log.Error("Failed to WithdrewDelegation on stakingPlugin: the candidate shares is no enough", "blockNumber",
 					blockNumber, "blockHash", blockHash.Hex(), "delAddr", delAddr, "nodeId", nodeId.String(), "stakingBlockNum",
 					stakingBlockNum, "can shares", can.Shares, "real withdrew delegate amount", realSub)
-				panic("the candidate shares is no enough")
+				if !gov.HawkingActive(sk.chainConfig, blockNumber, state) {
+					// A legacy WASM caller recovers this panic at the outer frame.
+					panic("the candidate shares is no enough")
+				}
+				return nil, nil, nil, nil, nil, errCandidateSharesNotEnough
 			}
 
 			if err := sk.db.SetCanPowerStore(blockHash, canAddr, can); nil != err {
@@ -2687,6 +2702,10 @@ func (sk *StakingPlugin) randomOrderValidatorQueue(blockNumber uint64, parentHas
 
 // NotifyPunishedVerifiers
 func (sk *StakingPlugin) SlashCandidates(state xcom.StateDB, blockHash common.Hash, blockNumber uint64, queue ...*staking.SlashNodeItem) error {
+	return sk.slashCandidates(state, blockHash, blockNumber, false, queue...)
+}
+
+func (sk *StakingPlugin) slashCandidates(state xcom.StateDB, blockHash common.Hash, blockNumber uint64, automatic bool, queue ...*staking.SlashNodeItem) error {
 	// Nodes that need to be deleted from the candidate list
 	// Keep governance votes that have been voted
 	invalidNodeIdMap := make(map[enode.IDv0]struct{}, 0)
@@ -2694,7 +2713,7 @@ func (sk *StakingPlugin) SlashCandidates(state xcom.StateDB, blockHash common.Ha
 	invalidRemoveGovNodeIdMap := make(map[enode.IDv0]struct{}, 0)
 
 	for _, slashItem := range queue {
-		needRemove, err := sk.toSlash(state, blockNumber, blockHash, slashItem)
+		needRemove, err := sk.toSlash(state, blockNumber, blockHash, automatic, slashItem)
 		if nil != err {
 			return err
 		}
@@ -2723,7 +2742,7 @@ func (sk *StakingPlugin) SlashCandidates(state xcom.StateDB, blockHash common.Ha
 	return nil
 }
 
-func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHash common.Hash, slashItem *staking.SlashNodeItem) (bool, error) {
+func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHash common.Hash, automatic bool, slashItem *staking.SlashNodeItem) (bool, error) {
 	log.Debug("Call SlashCandidates: call toSlash", "blockNumber", blockNumber, "blockHash", blockHash.Hex(),
 		"nodeId", slashItem.NodeId.String(), "amount", slashItem.Amount, "slashType", slashItem.SlashType,
 		"benefitAddr", slashItem.BenefitAddr)
@@ -2761,12 +2780,38 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 
 	// Balance that can only be effective for Slash
 	total := new(big.Int).Add(can.Released, can.RestrictingPlan)
+	hawking := gov.HawkingActive(sk.chainConfig, new(big.Int).SetUint64(blockNumber), state)
+	skipAutomaticShortfall := hawking && automatic && slashItem.SlashType == staking.LowRatio
 
 	if slashItem.Amount != nil && total.Cmp(slashItem.Amount) < 0 {
+		if skipAutomaticShortfall {
+			log.Warn("Skipping automatic zero-production slashing because candidate stake is insufficient",
+				"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(),
+				"candidate total amount", total, "slashing amount", slashItem.Amount)
+			return false, nil
+		}
 		log.Error("Warned to SlashCandidates: the candidate total staking amount is not enough",
 			"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(),
 			"candidate total amount", total, "slashing amount", slashItem.Amount)
 		return needRemove, staking.ErrSlashVonOverflow
+	}
+
+	// After Hawking, reject a shortfall before deleting power or moving
+	// balances. A later error would otherwise leave SnapshotDB and StateDB
+	// half-updated. Before Hawking the check stays after the balance slash.
+	willSlashBalance := !(can.IsLowRatio() && slashItem.SlashType.IsLowRatio())
+	sharesHaveBeenClean := can.IsInvalidLowRatioNotEnough() || can.IsInvalidLowRatioDel() || can.IsInvalidDuplicateSign() || can.IsInvalidWithdrew()
+	if hawking && willSlashBalance && !sharesHaveBeenClean && slashItem.Amount != nil && can.Shares.Cmp(slashItem.Amount) < 0 {
+		if skipAutomaticShortfall {
+			log.Warn("Skipping automatic zero-production slashing because candidate shares are insufficient",
+				"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(),
+				"candidate shares", can.Shares, "slash amount", slashItem.Amount)
+			return false, nil
+		}
+		log.Error("Failed to SlashCandidates: the candidate shares is no enough", "slashType", slashItem.SlashType,
+			"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(), "candidate shares",
+			can.Shares, "slash amount", slashItem.Amount)
+		return needRemove, errCandidateSharesNotEnough
 	}
 
 	// clean the candidate power, first
@@ -2815,24 +2860,18 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 			return needRemove, staking.ErrWrongSlashVonCalc
 		}
 
-		sharesHaveBeenClean := func() bool {
-			return (can.IsInvalidLowRatioNotEnough() ||
-				can.IsInvalidLowRatioDel() ||
-				can.IsInvalidDuplicateSign() ||
-				can.IsInvalidWithdrew())
-		}
-
 		// If the shares is zero, don't need to sub shares
-		if !sharesHaveBeenClean() {
+		if !sharesHaveBeenClean {
 			// first slash and no withdrew
 			// sub Shares to effect power
 			if can.Shares.Cmp(slashItem.Amount) >= 0 {
 				can.SubShares(slashItem.Amount)
 			} else {
+				auditStakingShares(state, can, canAddr, can.StakingAddress, "slash_staking", slashItem.Amount)
 				log.Error("Failed to SlashCandidates: the candidate shares is no enough", "slashType", slashItem.SlashType,
 					"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(), "candidate shares",
 					can.Shares, "slash amount", slashItem.Amount)
-				panic("the candidate shares is no enough")
+				return needRemove, errCandidateSharesNotEnough
 			}
 		}
 	}
@@ -2845,7 +2884,9 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 		"needRemove", needRemove, "needReturnHes", needReturnHes, "current can.Status", can.Status, "need to superpose status", changeStatus)
 
 	if needRemove {
-		if err := sk.rewardMgr.ReturnDelegateReward(can.BenefitAddress, can.CurrentEpochDelegateReward, state); err != nil {
+		err := sk.rewardMgr.ReturnDelegateReward(can.BenefitAddress, can.CurrentEpochDelegateReward, state)
+		auditCandidateReward(state, can, "slashing_benefit_payout", hawkingaudit.PayBenefit, err == nil, true)
+		if err != nil {
 			log.Error("Call SlashCandidates:return delegateReward", "err", err)
 		}
 		can.CleanCurrentEpochDelegateReward()
@@ -2928,6 +2969,16 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 		}
 	}
 	return needRemove, nil
+}
+
+func auditStakingShares(state xcom.StateDB, candidate *staking.Candidate, node common.NodeAddress, account common.Address, operation string, amount *big.Int) {
+	if hawkingaudit.Enabled(state) {
+		hawkingaudit.Record(state, hawkingaudit.Event{
+			Kind: "staking_share_check_after_accounting_writes", Operation: operation,
+			Account: account.Hex(), Contract: vm.StakingContractAddr.Hex(), NodeAddress: node.Hex(),
+			StakingBlock: candidate.StakingBlockNum, Amount: amount.String(), Available: candidate.Shares.String(),
+		})
+	}
 }
 
 func (sk *StakingPlugin) removeFromVerifiers(blockNumber uint64, blockHash common.Hash, slashNodeIdMap map[enode.IDv0]struct{}) error {

@@ -137,7 +137,12 @@ func (bA *BitArray) Or(o *BitArray) *BitArray {
 	bA.mtx.Lock()
 	o.mtx.Lock()
 	c := bA.copyBits(MaxUInt(bA.Bits, o.Bits))
-	smaller := MinInt(len(bA.Elems), len(o.Elems))
+	// c already holds bA right-padded with zeroes to the longer of the two sizes,
+	// so every word of o that falls within that size has to be OR-ed in. Bounding
+	// the loop by len(bA.Elems) instead of len(c.Elems) silently dropped o's
+	// trailing words whenever o was the longer operand, which made Or
+	// non-commutative and lost set bits of a larger bitmap.
+	smaller := MinInt(len(c.Elems), len(o.Elems))
 	for i := 0; i < smaller; i++ {
 		c.Elems[i] |= o.Elems[i]
 	}
@@ -300,12 +305,12 @@ func (bA *BitArray) getTrueIndices() []uint32 {
 	return trueIndices
 }
 
-// String returns a string representation of BitArray: BA{<bit-string>},
+// String returns a string representation of BitArray: BA{<bits>:<bit-string>},
 // where <bit-string> is a sequence of 'x' (1) and '_' (0).
 // The <bit-string> includes spaces and newlines to help people.
 // For a simple sequence of 'x' and '_' characters with no spaces or newlines,
 // see the MarshalJSON() method.
-// Example: "BA{_x_}" or "nil-BitArray" for nil.
+// Example: "BA{4:_x__}" or "nil-BitArray" for nil.
 func (bA *BitArray) String() string {
 	return bA.StringIndented("")
 }

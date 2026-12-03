@@ -30,6 +30,7 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/node"
 	"github.com/PlatONnetwork/PlatON-Go/p2p/enode"
 	"github.com/PlatONnetwork/PlatON-Go/params"
+	"github.com/PlatONnetwork/PlatON-Go/rlp"
 	"github.com/PlatONnetwork/PlatON-Go/x/staking"
 	"github.com/PlatONnetwork/PlatON-Go/x/xcom"
 	"github.com/PlatONnetwork/PlatON-Go/x/xutil"
@@ -108,6 +109,65 @@ func Gte150Version(version uint32) bool {
 
 func (g *Gov) Gte160VersionState(state xcom.StateDB) bool {
 	return Gte160Version(g.GetCurrentActiveVersion(state))
+}
+
+// HawkingActive reports whether 1.6.0 rules apply at number.
+// A chain-config HawkingBlock (or 1.6.0 genesis) and a governance version
+// already stored in state are both sufficient. Callers that only read the
+// governance version miss the config-fork window.
+func HawkingActive(config *params.ChainConfig, number *big.Int, state xcom.StateDB) bool {
+	if config != nil && config.IsHawking(number) {
+		return true
+	}
+	if state == nil {
+		return false
+	}
+	return NewGov(nil).Gte160VersionState(state)
+}
+
+// VersionActivates reports whether a pre-active version proposal turns on
+// 1.6.0 at number. Header validation runs before BeginBlock activates the
+// version, so it needs this to treat the activation block as Hawking.
+// blockHash is the parent hash snapshotdb keys the pre-active proposal by.
+func VersionActivates(db snapshotdb.DB, blockHash common.Hash, number *big.Int, state xcom.StateDB) bool {
+	active, _ := VersionActivationAt(db, blockHash, number, state)
+	return active
+}
+
+// VersionActivationAt checks the pre-active records in the parent snapshot.
+// An unavailable snapshot or inconsistent governance records defer the
+// decision to block execution.
+func VersionActivationAt(db snapshotdb.DB, blockHash common.Hash, number *big.Int, state xcom.StateDB) (active, certain bool) {
+	reader, ok := db.(interface {
+		GetAtBlock(common.Hash, []byte) ([]byte, error)
+	})
+	if !ok || number == nil || !number.IsUint64() || state == nil || blockHash == common.ZeroHash {
+		return false, false
+	}
+	data, idErr := reader.GetAtBlock(blockHash, KeyPreActiveProposal())
+	versionData, versionErr := reader.GetAtBlock(blockHash, KeyPreActiveVersion())
+	if errors.Is(idErr, snapshotdb.ErrNotFound) && errors.Is(versionErr, snapshotdb.ErrNotFound) {
+		return false, true
+	}
+	var id common.Hash
+	var pending uint32
+	if idErr != nil || versionErr != nil || rlp.DecodeBytes(data, &id) != nil || id == common.ZeroHash || rlp.DecodeBytes(versionData, &pending) != nil {
+		return false, false
+	}
+	gdb := NewGovDB(db)
+	proposal, err := gdb.GetExistProposal(id, state)
+	version, ok := proposal.(*VersionProposal)
+	if err != nil || !ok || version.GetProposalID() != id || version.NewVersion != pending {
+		return false, false
+	}
+	if !Gte160Version(pending) || version.GetActiveBlock() != number.Uint64() {
+		return false, true
+	}
+	tally, err := gdb.GetTallyResult(id, state)
+	if err != nil || tally == nil || tally.Status != PreActive || tally.ProposalID != id {
+		return false, false
+	}
+	return true, true
 }
 
 func Gte160Version(version uint32) bool {

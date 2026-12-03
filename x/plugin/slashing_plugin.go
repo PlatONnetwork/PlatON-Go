@@ -180,7 +180,7 @@ func (sp *SlashingPlugin) BeginBlock(blockHash common.Hash, header *types.Header
 			if len(slashQueue) != 0 {
 				//stats
 				sp.saveSlashNode(header.Number.Uint64(), slashQueue)
-				if err := sp.stk.SlashCandidates(state, blockHash, header.Number.Uint64(), slashQueue...); nil != err {
+				if err := sp.stk.slashCandidates(state, blockHash, header.Number.Uint64(), true, slashQueue...); nil != err {
 					log.Error("Failed to BeginBlock, call SlashCandidates is failed", "blockNumber", header.Number.Uint64(), "blockHash", blockHash.TerminalString(), "err", err)
 					return err
 				}

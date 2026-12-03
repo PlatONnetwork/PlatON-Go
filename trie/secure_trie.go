@@ -245,6 +245,25 @@ func (t *StateTrie) Copy() *StateTrie {
 	return cpy
 }
 
+// CopyWithOwner copies a storage trie to a new account in the hash-based scheme.
+// The copy retains in-memory changes and resolves persistent nodes by hash.
+func (t *StateTrie) CopyWithOwner(owner common.Hash) *StateTrie {
+	cpy := t.Copy()
+	cpy.trie = *t.trie.Copy()
+	cpy.trie.owner = owner
+	reader := *t.trie.reader
+	reader.owner = owner
+	cpy.trie.reader = &reader
+	if t.secKeyCacheOwner == t {
+		cpy.secKeyCache = make(map[string][]byte, len(t.secKeyCache))
+		for hash, key := range t.secKeyCache {
+			cpy.secKeyCache[hash] = key
+		}
+		cpy.secKeyCacheOwner = cpy
+	}
+	return cpy
+}
+
 func (t *StateTrie) New() *StateTrie {
 	cpy := &StateTrie{
 		trie: *t.trie.DeepCopyTrie(),

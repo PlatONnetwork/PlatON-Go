@@ -26,6 +26,7 @@ import (
 	"sync"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/common/hawkingaudit"
 	cvm "github.com/PlatONnetwork/PlatON-Go/common/vm"
 	"github.com/PlatONnetwork/PlatON-Go/core/cbfttypes"
 	"github.com/PlatONnetwork/PlatON-Go/core/snapshotdb"
@@ -257,6 +258,7 @@ func (bcr *BlockChainReactor) NewBlock(header *types.Header, state xcom.StateDB,
 		return err
 	}
 
+	defer hawkingaudit.AtPhase(state, hawkingaudit.BeginBlock)()
 	for _, pluginRule := range bcr.beginRule {
 		if plugin, ok := bcr.basePluginMap[pluginRule]; ok {
 			if err := plugin.BeginBlock(blockHash, header, state); nil != err {
@@ -328,6 +330,7 @@ func (bcr *BlockChainReactor) EndBlocker(header *types.Header, state xcom.StateD
 		return err
 	}
 
+	defer hawkingaudit.AtPhase(state, hawkingaudit.EndBlock)()
 	for _, pluginRule := range bcr.endRule {
 		if plugin, ok := bcr.basePluginMap[pluginRule]; ok {
 			if err := plugin.EndBlock(blockHash, header, state); nil != err {
