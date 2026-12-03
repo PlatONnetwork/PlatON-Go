@@ -167,7 +167,7 @@ func TestHawkingDelegatecallRestrictingRejected(t *testing.T) {
 	chain.StateDB.SetCode(attackerContract, delegatecallRestrictingCode(t, cvm.RestrictingContractAddr, calldata))
 
 	before := new(big.Int).Set(chain.StateDB.GetBalance(victim))
-	if _, _, err := evm.Call(AccountRef(victim), attackerContract, nil, 8000000, big.NewInt(0)); err != nil {
+	if _, _, err := evm.Call(InvokedByTx, AccountRef(victim), attackerContract, nil, 8000000, big.NewInt(0)); err != nil {
 		t.Fatalf("victim->attacker CALL failed: %v", err)
 	}
 	after := chain.StateDB.GetBalance(victim)
@@ -193,7 +193,7 @@ func TestHawkingDirectCallRestrictingStillWorks(t *testing.T) {
 	plans := []restricting.RestrictingPlan{{Epoch: 1, Amount: new(big.Int).Set(drain)}}
 	calldata := encodeRestrictingCreate(t, victim, plans)
 
-	if _, _, err := evm.Call(AccountRef(victim), cvm.RestrictingContractAddr, calldata, 8000000, big.NewInt(0)); err != nil {
+	if _, _, err := evm.Call(InvokedByTx, AccountRef(victim), cvm.RestrictingContractAddr, calldata, 8000000, big.NewInt(0)); err != nil {
 		t.Fatalf("direct CALL to restricting failed: %v", err)
 	}
 	if after := chain.StateDB.GetBalance(victim); after.Sign() != 0 {
@@ -228,7 +228,7 @@ func TestHawkingStaticcallRestrictingRejected(t *testing.T) {
 	chain.StateDB.SetCode(callerContract, staticcallRestrictingCode(t, cvm.RestrictingContractAddr, calldata))
 
 	before := new(big.Int).Set(chain.StateDB.GetBalance(callerContract))
-	if _, _, err := evm.Call(AccountRef(victim), callerContract, nil, 8000000, big.NewInt(0)); err != nil {
+	if _, _, err := evm.Call(InvokedByTx, AccountRef(victim), callerContract, nil, 8000000, big.NewInt(0)); err != nil {
 		t.Fatalf("outer CALL failed: %v", err)
 	}
 	after := chain.StateDB.GetBalance(callerContract)
@@ -438,7 +438,7 @@ func TestPreHawkingDelegatecallRestrictingStillAllowed(t *testing.T) {
 	calldata := encodeRestrictingCreate(t, attackerEOA, plans)
 	chain.StateDB.SetCode(attackerContract, delegatecallRestrictingCode(t, cvm.RestrictingContractAddr, calldata))
 
-	if _, _, err := evm.Call(AccountRef(victim), attackerContract, nil, 8000000, big.NewInt(0)); err != nil {
+	if _, _, err := evm.Call(InvokedByTx, AccountRef(victim), attackerContract, nil, 8000000, big.NewInt(0)); err != nil {
 		t.Fatalf("pre-hawking victim->attacker CALL failed: %v", err)
 	}
 	if after := chain.StateDB.GetBalance(victim); after.Sign() != 0 {

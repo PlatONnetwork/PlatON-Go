@@ -3767,7 +3767,7 @@ func TestStakingPlugin_GetHistoryVerifierList(t *testing.T) {
 
 	//
 	headerMap := make(map[int]*types.Header, 0)
-	switchNum := int(xutil.ConsensusSize() - xcom.ElectionDistance())
+	switchNum := int(xutil.ConsensusSize() - params.ElectionDistance())
 	parentHash := genesis.Hash()
 	for i := 0; i <= int(xutil.ConsensusSize()); i++ {
 
