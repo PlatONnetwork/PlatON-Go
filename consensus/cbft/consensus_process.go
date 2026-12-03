@@ -171,8 +171,15 @@ func (cbft *Cbft) OnViewChange(id string, msg *protocols.ViewChange) error {
 	cbft.log.Debug("Receive ViewChange", "id", id, "msg", msg.String())
 	if err := cbft.safetyRules.ViewChangeRules(msg); err != nil {
 		if err.Fetch() {
-			// Verify the ViewChange signature before trusting its PrepareQC to fetch.
-			if e := cbft.verifyConsensusSign(msg); e != nil {
+			if epochErr := cbft.validatorPool.EnableVerifyEpoch(msg.Epoch); epochErr != nil {
+				// A lagging node may need the current epoch's QC to reach the
+				// next validator set. fetchBlock verifies the QC before requesting blocks.
+				localEpoch := cbft.state.Epoch()
+				qc := msg.PrepareQC
+				if msg.Epoch != localEpoch+1 || qc == nil || qc.Epoch != localEpoch {
+					return epochErr
+				}
+			} else if e := cbft.verifyConsensusSign(msg); e != nil {
 				signatureCheckFailureMeter.Mark(1)
 				return e
 			}

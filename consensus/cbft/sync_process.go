@@ -20,7 +20,6 @@ import (
 	"container/list"
 	"fmt"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/state"
@@ -30,7 +29,9 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/protocols"
 	ctypes "github.com/PlatONnetwork/PlatON-Go/consensus/cbft/types"
 	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/utils"
+	"github.com/PlatONnetwork/PlatON-Go/core/cbfttypes"
 	"github.com/PlatONnetwork/PlatON-Go/core/types"
+	"github.com/PlatONnetwork/PlatON-Go/trie"
 )
 
 var syncPrepareVotesInterval = 3 * time.Second
@@ -62,7 +63,7 @@ func (cbft *Cbft) fetchBlock(id string, hash common.Hash, number uint64, qc *cty
 	}
 
 	if qc != nil {
-		if err := cbft.verifyPrepareQC(number, hash, qc); err != nil {
+		if err := cbft.verifyFetchPrepareQC(number, hash, qc); err != nil {
 			cbft.log.Warn(fmt.Sprintf("Verify prepare qc failed, error:%s", err.Error()))
 			return
 		}
@@ -93,39 +94,11 @@ func (cbft *Cbft) fetchBlock(id string, hash common.Hash, number uint64, qc *cty
 			return
 		}
 
-		var wg sync.WaitGroup
-		var asyncCallErr error
-		// Handle block
 		for i, block := range blockList.Blocks {
-			if asyncCallErr != nil {
+			if err := cbft.executeFetchedBlock(block, parentBlock, blockList.QC[i]); err != nil {
+				cbft.log.Warn("Process fetched block failed", "err", err)
 				return
 			}
-			if block.ParentHash() != parentBlock.Hash() {
-				cbft.log.Debug("Response block is error", "blockHash", block.Hash(), "blockNumber", block.NumberU64(), "parentHash", parentBlock.Hash(), "parentNumber", parentBlock.NumberU64())
-				return
-			}
-			if err := cbft.blockCacheWriter.Execute(block, parentBlock); err != nil {
-				cbft.log.Error("Execute block failed", "hash", block.Hash(), "number", block.NumberU64(), "error", err)
-				return
-			}
-			wg.Add(1)
-
-			qc := blockList.QC[i]
-			// Update the results to the CBFT state machine
-			cbft.asyncCallCh <- func() {
-				if err := cbft.verifyPrepareQC(block.NumberU64(), block.Hash(), qc); err != nil {
-					cbft.log.Error("Verify block prepare qc failed", "hash", block.Hash(), "number", block.NumberU64(), "error", err)
-					asyncCallErr = err
-					wg.Done()
-					return
-				}
-				if err := cbft.OnInsertQCBlock([]*types.Block{block}, []*ctypes.QuorumCert{qc}); err != nil {
-					cbft.log.Warn("Insert block failed", "error", err)
-					asyncCallErr = err
-				}
-				wg.Done()
-			}
-			wg.Wait()
 			parentBlock = block
 		}
 
@@ -144,6 +117,10 @@ func (cbft *Cbft) fetchBlock(id string, hash common.Hash, number uint64, qc *cty
 		}
 
 		for i, forkedBlock := range blockList.ForkedBlocks {
+			if forkedBlock == nil {
+				cbft.log.Warn("Missing fetched forked block")
+				return
+			}
 			for _, localForkedBlock := range localForkedBlocks {
 				if forkedBlock.NumberU64() == localForkedBlock.NumberU64() && forkedBlock.Hash() != localForkedBlock.Hash() {
 					filteredForkedBlocks = append(filteredForkedBlocks, forkedBlock)
@@ -156,46 +133,12 @@ func (cbft *Cbft) fetchBlock(id string, hash common.Hash, number uint64, qc *cty
 			cbft.log.Debug("FilteredForkedBlocks", "number", filteredForkedBlocks[0].NumberU64(), "hash", filteredForkedBlocks[0].Hash().TerminalString())
 		}
 
-		// Execution forked block.
-		for _, forkedBlock := range filteredForkedBlocks {
-			if forkedBlock.NumberU64() != parentBlock.NumberU64() {
-				cbft.log.Error("Invalid forked block", "lastParentNumber", parentBlock.NumberU64(), "forkedBlockNumber", forkedBlock.NumberU64())
-				break
-			}
-		}
-
-		// Verify forked block and execute.
 		for i, forkedBlock := range filteredForkedBlocks {
-			if asyncCallErr != nil {
+			parent := cbft.blockTree.FindBlockByHash(forkedBlock.ParentHash())
+			if err := cbft.executeFetchedBlock(forkedBlock, parent, filteredForkedQCs[i]); err != nil {
+				cbft.log.Warn("Process fetched forked block failed", "err", err)
 				return
 			}
-			parentBlock := cbft.blockTree.FindBlockByHash(forkedBlock.ParentHash())
-			if parentBlock == nil {
-				cbft.log.Debug("Response forked block is error", "blockHash", forkedBlock.Hash(), "blockNumber", forkedBlock.NumberU64())
-				return
-			}
-
-			if err := cbft.blockCacheWriter.Execute(forkedBlock, parentBlock); err != nil {
-				cbft.log.Error("Execute forked block failed", "hash", forkedBlock.Hash(), "number", forkedBlock.NumberU64(), "error", err)
-				return
-			}
-			wg.Add(1)
-
-			forkedQC := filteredForkedQCs[i]
-			cbft.asyncCallCh <- func() {
-				if err := cbft.verifyPrepareQC(forkedBlock.NumberU64(), forkedBlock.Hash(), forkedQC); err != nil {
-					cbft.log.Error("Verify forked block prepare qc failed", "hash", forkedBlock.Hash(), "number", forkedBlock.NumberU64(), "error", err)
-					asyncCallErr = err
-					wg.Done()
-					return
-				}
-				if err := cbft.OnInsertQCBlock([]*types.Block{forkedBlock}, []*ctypes.QuorumCert{forkedQC}); err != nil {
-					cbft.log.Error("Insert forked block failed", "error", err)
-					asyncCallErr = err
-				}
-				wg.Done()
-			}
-			wg.Wait()
 		}
 	}
 
@@ -209,6 +152,79 @@ func (cbft *Cbft) fetchBlock(id string, hash common.Hash, number uint64, qc *cty
 	//utils.SetTrue(&cbft.fetching)
 	cbft.fetcher.AddTask(id, match, executor, expire)
 	cbft.network.Send(id, &protocols.GetQCBlockList{BlockHash: baseBlockHash, BlockNumber: baseBlockNumber})
+}
+
+func (cbft *Cbft) verifyFetchPrepareQC(number uint64, hash common.Hash, qc *ctypes.QuorumCert) error {
+	if qc == nil {
+		return fmt.Errorf("missing fetched block QC")
+	}
+	if err := cbft.validatorPool.EnableVerifyEpoch(qc.Epoch); err != nil {
+		return err
+	}
+	set := qc.ValidatorSet
+	if set == nil || set.Size() > uint32(cbft.validatorPool.Len(qc.Epoch)) ||
+		len(set.Elems) != int((uint64(set.Size())+63)/64) {
+		return fmt.Errorf("invalid validator bitmap in fetched block QC")
+	}
+	return cbft.verifyPrepareQC(number, hash, qc)
+}
+
+func (cbft *Cbft) executeFetchedBlock(block, parent *types.Block, qc *ctypes.QuorumCert) error {
+	if block == nil || parent == nil {
+		return fmt.Errorf("missing fetched block or parent")
+	}
+	if err := block.SanityCheck(); err != nil {
+		return err
+	}
+	number, hash := block.NumberU64(), block.Hash()
+	if number != parent.NumberU64()+1 || block.ParentHash() != parent.Hash() {
+		return fmt.Errorf("fetched block %d %s does not follow parent %d %s", number, hash, parent.NumberU64(), parent.Hash())
+	}
+	// Verify against the validator set on the consensus loop. Each block is
+	// inserted before checking its successor, since insertion can switch epochs.
+	onConsensusLoop := func(run func() error) error {
+		result := make(chan error, 1)
+		select {
+		case cbft.asyncCallCh <- func() { result <- run() }:
+		case <-cbft.exitCh:
+			return fmt.Errorf("consensus closed while fetching block")
+		}
+		select {
+		case err := <-result:
+			return err
+		case <-cbft.exitCh:
+			return fmt.Errorf("consensus closed while fetching block")
+		}
+	}
+	var validators *cbfttypes.Validators
+	if err := onConsensusLoop(func() error {
+		if err := cbft.verifyFetchPrepareQC(number, hash, qc); err != nil {
+			return err
+		}
+		validators = cbft.validatorPool.Validators(qc.Epoch)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("verify fetched block %d %s QC: %w", number, hash, err)
+	}
+	// The QC authenticates the header. Check the response's transactions
+	// against that header before passing them to the block executor.
+	if types.DeriveSha(block.Transactions(), trie.NewStackTrie(nil)) != block.TxHash() {
+		return fmt.Errorf("fetched block %d %s transaction root mismatch", number, hash)
+	}
+	if err := cbft.blockCacheWriter.Execute(block, parent); err != nil {
+		return fmt.Errorf("execute fetched block %d %s: %w", number, hash, err)
+	}
+	return onConsensusLoop(func() error {
+		if err := cbft.validatorPool.EnableVerifyEpoch(qc.Epoch); err != nil {
+			return err
+		}
+		if cbft.validatorPool.Validators(qc.Epoch) != validators {
+			if err := cbft.verifyFetchPrepareQC(number, hash, qc); err != nil {
+				return err
+			}
+		}
+		return cbft.OnInsertQCBlock([]*types.Block{block}, []*ctypes.QuorumCert{qc})
+	})
 }
 
 // Obtain blocks that are not in the local according to the proposed block
