@@ -115,11 +115,12 @@ type diffLayer struct {
 	// happen that in the tx_1, account A is self-destructed while in the tx_2
 	// it's recreated. But we still need this marker to indicate the "old" A is
 	// deleted, all data in other set belongs to the "new" A.
-	destructSet map[common.Hash]struct{}               // Keyed markers for deleted (and potentially) recreated accounts
-	accountList []common.Hash                          // List of account for iteration. If it exists, it's sorted, otherwise it's nil
-	accountData map[common.Hash][]byte                 // Keyed accounts for direct retrieval (nil means deleted)
-	storageList map[common.Hash][]common.Hash          // List of storage slots for iterated retrievals, one per account. Any existing lists are sorted if non-nil
-	storageData map[common.Hash]map[common.Hash][]byte // Keyed storage slots for direct retrieval. one per account (nil means deleted)
+	destructSet    map[common.Hash]struct{}               // Keyed markers for deleted (and potentially) recreated accounts
+	accountList    []common.Hash                          // List of account for iteration. If it exists, it's sorted, otherwise it's nil
+	accountData    map[common.Hash][]byte                 // Keyed accounts for direct retrieval (nil means deleted)
+	storageList    map[common.Hash][]common.Hash          // List of storage slots for iterated retrievals, one per account. Any existing lists are sorted if non-nil
+	storageData    map[common.Hash]map[common.Hash][]byte // Keyed storage slots for direct retrieval. one per account (nil means deleted)
+	storageRepairs map[common.Hash]struct{}               // Inherited storage awaiting materialization.
 
 	diffed *bloomfilter.Filter // Bloom filter tracking all the diffed items up to the disk layer
 
@@ -295,9 +296,14 @@ func (dl *diffLayer) Account(hash common.Hash) (*Account, error) {
 //
 // Note the returned account is not a copy, please don't modify it.
 func (dl *diffLayer) AccountRLP(hash common.Hash) ([]byte, error) {
+	dl.lock.RLock()
+	// Check staleness before reaching further.
+	if dl.Stale() {
+		dl.lock.RUnlock()
+		return nil, ErrSnapshotStale
+	}
 	// Check the bloom filter first whether there's even a point in reaching into
 	// all the maps in all the layers below
-	dl.lock.RLock()
 	hit := dl.diffed.Contains(accountBloomHasher(hash))
 	if !hit {
 		hit = dl.diffed.Contains(destructBloomHasher(hash))
@@ -364,6 +370,11 @@ func (dl *diffLayer) Storage(accountHash, storageHash common.Hash) ([]byte, erro
 	// Check the bloom filter first whether there's even a point in reaching into
 	// all the maps in all the layers below
 	dl.lock.RLock()
+	// Check staleness before reaching further.
+	if dl.Stale() {
+		dl.lock.RUnlock()
+		return nil, ErrSnapshotStale
+	}
 	hit := dl.diffed.Contains(storageBloomHasher{accountHash, storageHash})
 	if !hit {
 		hit = dl.diffed.Contains(destructBloomHasher(accountHash))
@@ -460,6 +471,13 @@ func (dl *diffLayer) flatten() snapshot {
 		parent.destructSet[hash] = struct{}{}
 		delete(parent.accountData, hash)
 		delete(parent.storageData, hash)
+		delete(parent.storageRepairs, hash)
+	}
+	if len(dl.storageRepairs) > 0 && parent.storageRepairs == nil {
+		parent.storageRepairs = make(map[common.Hash]struct{})
+	}
+	for hash := range dl.storageRepairs {
+		parent.storageRepairs[hash] = struct{}{}
 	}
 	for hash, data := range dl.accountData {
 		parent.accountData[hash] = data
@@ -479,15 +497,16 @@ func (dl *diffLayer) flatten() snapshot {
 	}
 	// Return the combo parent
 	return &diffLayer{
-		parent:      parent.parent,
-		origin:      parent.origin,
-		root:        dl.root,
-		destructSet: parent.destructSet,
-		accountData: parent.accountData,
-		storageData: parent.storageData,
-		storageList: make(map[common.Hash][]common.Hash),
-		diffed:      dl.diffed,
-		memory:      parent.memory + dl.memory,
+		parent:         parent.parent,
+		origin:         parent.origin,
+		root:           dl.root,
+		destructSet:    parent.destructSet,
+		accountData:    parent.accountData,
+		storageData:    parent.storageData,
+		storageRepairs: parent.storageRepairs,
+		storageList:    make(map[common.Hash][]common.Hash),
+		diffed:         dl.diffed,
+		memory:         parent.memory + dl.memory,
 	}
 }
 

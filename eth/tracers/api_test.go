@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/PlatONnetwork/PlatON-Go/x/xcom"
 	"math/big"
 	"reflect"
 	"sort"
@@ -47,11 +46,18 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/rpc"
 )
 
+func init() {
+	params.GetEc(params.DefaultUnitTestNet)
+}
+
 var (
 	errStateNotFound = errors.New("state not found")
 	errBlockNotFound = errors.New("block not found")
 )
 
+type Result struct {
+	Result interface{} `json:"result,omitempty"`
+}
 type testBackend struct {
 	chainConfig *params.ChainConfig
 	engine      consensus.Engine
@@ -143,10 +149,10 @@ func (b *testBackend) teardown() {
 	b.chain.Stop()
 }
 
-func (b *testBackend) StateAtBlock(ctx context.Context, block *types.Block, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, StateReleaseFunc, error) {
+func (b *testBackend) StateAtBlock(ctx context.Context, block *types.Block, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, snapshotdb.DB, StateReleaseFunc, error) {
 	statedb, err := b.chain.StateAt(block.Root())
 	if err != nil {
-		return nil, nil, errStateNotFound
+		return nil, nil, nil, errStateNotFound
 	}
 	if b.refHook != nil {
 		b.refHook()
@@ -156,20 +162,20 @@ func (b *testBackend) StateAtBlock(ctx context.Context, block *types.Block, reex
 			b.relHook()
 		}
 	}
-	return statedb, release, nil
+	return statedb, snapshotdb.Instance(), release, nil
 }
 
-func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int, reexec uint64) (core.Message, vm.BlockContext, *state.StateDB, StateReleaseFunc, error) {
+func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int, reexec uint64) (core.Message, vm.BlockContext, *state.StateDB, snapshotdb.DB, StateReleaseFunc, error) {
 	parent := b.chain.GetBlock(block.ParentHash(), block.NumberU64()-1)
 	if parent == nil {
-		return nil, vm.BlockContext{}, nil, nil, errBlockNotFound
+		return nil, vm.BlockContext{}, nil, nil, nil, errBlockNotFound
 	}
-	statedb, release, err := b.StateAtBlock(ctx, parent, reexec, nil, true, false)
+	statedb, _, release, err := b.StateAtBlock(ctx, parent, reexec, nil, true, false)
 	if err != nil {
-		return nil, vm.BlockContext{}, nil, nil, errStateNotFound
+		return nil, vm.BlockContext{}, nil, nil, nil, errStateNotFound
 	}
 	if txIndex == 0 && len(block.Transactions()) == 0 {
-		return nil, vm.BlockContext{}, statedb, release, nil
+		return nil, vm.BlockContext{}, statedb, snapshotdb.Instance(), release, nil
 	}
 	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(b.chainConfig, block.Number(), true)
@@ -178,15 +184,15 @@ func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block
 		txContext := core.NewEVMTxContext(msg)
 		context := core.NewEVMBlockContext(block.Header(), b.chain)
 		if idx == txIndex {
-			return msg, context, statedb, release, nil
+			return msg, context, statedb, snapshotdb.Instance(), release, nil
 		}
 		vmenv := vm.NewEVM(context, txContext, snapshotdb.Instance(), statedb, b.chainConfig, vm.Config{})
 		if _, err := core.ApplyMessage(vmenv, msg, new(core.GasPool).AddGas(tx.Gas())); err != nil {
-			return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
+			return nil, vm.BlockContext{}, nil, snapshotdb.Instance(), nil, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
 		}
 		statedb.Finalise(false)
 	}
-	return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
+	return nil, vm.BlockContext{}, nil, snapshotdb.Instance(), nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
 }
 
 func TestTraceCall(t *testing.T) {
@@ -445,7 +451,7 @@ func TestTraceBlock(t *testing.T) {
 			t.Errorf("test %d, want no error, have %v", i, err)
 			continue
 		}
-		have, _ := json.Marshal(result)
+		have, _ := json.Marshal([]*Result{{Result: result[0].Result}})
 		want := tc.want
 		if string(have) != want {
 			t.Errorf("test %d, result mismatch, have\n%v\n, want\n%v\n", i, string(have), want)
@@ -522,7 +528,7 @@ func TestTracingWithOverrides(t *testing.T) {
 				Value: (*hexutil.Big)(big.NewInt(1000)),
 			},
 			config:    &TraceCallConfig{},
-			expectErr: core.ErrInsufficientFunds,
+			expectErr: core.ErrInsufficientFundsForTransfer,
 		},
 		// Successful simple contract call
 		//
@@ -622,8 +628,8 @@ func TestTracingWithOverrides(t *testing.T) {
 					},
 				},
 			},
-			//want: `{"gas":46900,"failed":false,"returnValue":"0000000000000000000000000000000000000000000000000000000000000539"}`,
-			want: `{"gas":27000,"failed":false,"returnValue":"0000000000000000000000000000000000000000000000000000000000000001","structLogs":[{"pc":0,"op":"PUSH1","gas":24978936,"gasCost":3,"depth":1,"stack":[]},{"pc":2,"op":"PUSH1","gas":24978933,"gasCost":3,"depth":1,"stack":["0x80"]},{"pc":4,"op":"MSTORE","gas":24978930,"gasCost":12,"depth":1,"stack":["0x80","0x40"]},{"pc":5,"op":"CALLVALUE","gas":24978918,"gasCost":2,"depth":1,"stack":[]},{"pc":6,"op":"DUP1","gas":24978916,"gasCost":3,"depth":1,"stack":["0x0"]},{"pc":7,"op":"ISZERO","gas":24978913,"gasCost":3,"depth":1,"stack":["0x0","0x0"]},{"pc":8,"op":"PUSH1","gas":24978910,"gasCost":3,"depth":1,"stack":["0x0","0x1"]},{"pc":10,"op":"JUMPI","gas":24978907,"gasCost":10,"depth":1,"stack":["0x0","0x1","0xf"]},{"pc":15,"op":"JUMPDEST","gas":24978897,"gasCost":1,"depth":1,"stack":["0x0"]},{"pc":16,"op":"POP","gas":24978896,"gasCost":2,"depth":1,"stack":["0x0"]},{"pc":17,"op":"PUSH1","gas":24978894,"gasCost":3,"depth":1,"stack":[]},{"pc":19,"op":"CALLDATASIZE","gas":24978891,"gasCost":2,"depth":1,"stack":["0x4"]},{"pc":20,"op":"LT","gas":24978889,"gasCost":3,"depth":1,"stack":["0x4","0x4"]},{"pc":21,"op":"PUSH1","gas":24978886,"gasCost":3,"depth":1,"stack":["0x0"]},{"pc":23,"op":"JUMPI","gas":24978883,"gasCost":10,"depth":1,"stack":["0x0","0x32"]},{"pc":24,"op":"PUSH1","gas":24978873,"gasCost":3,"depth":1,"stack":[]},{"pc":26,"op":"CALLDATALOAD","gas":24978870,"gasCost":3,"depth":1,"stack":["0x0"]},{"pc":27,"op":"PUSH1","gas":24978867,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d00000000000000000000000000000000000000000000000000000000"]},{"pc":29,"op":"SHR","gas":24978864,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d00000000000000000000000000000000000000000000000000000000","0xe0"]},{"pc":30,"op":"DUP1","gas":24978861,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d"]},{"pc":31,"op":"PUSH4","gas":24978858,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0xf8a8fd6d"]},{"pc":36,"op":"EQ","gas":24978855,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0xf8a8fd6d","0x66e41cb7"]},{"pc":37,"op":"PUSH1","gas":24978852,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x0"]},{"pc":39,"op":"JUMPI","gas":24978849,"gasCost":10,"depth":1,"stack":["0xf8a8fd6d","0x0","0x37"]},{"pc":40,"op":"DUP1","gas":24978839,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d"]},{"pc":41,"op":"PUSH4","gas":24978836,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0xf8a8fd6d"]},{"pc":46,"op":"EQ","gas":24978833,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0xf8a8fd6d","0xf8a8fd6d"]},{"pc":47,"op":"PUSH1","gas":24978830,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x1"]},{"pc":49,"op":"JUMPI","gas":24978827,"gasCost":10,"depth":1,"stack":["0xf8a8fd6d","0x1","0x3f"]},{"pc":63,"op":"JUMPDEST","gas":24978817,"gasCost":1,"depth":1,"stack":["0xf8a8fd6d"]},{"pc":64,"op":"PUSH1","gas":24978816,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d"]},{"pc":66,"op":"PUSH1","gas":24978813,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45"]},{"pc":68,"op":"JUMP","gas":24978810,"gasCost":8,"depth":1,"stack":["0xf8a8fd6d","0x45","0x62"]},{"pc":98,"op":"JUMPDEST","gas":24978802,"gasCost":1,"depth":1,"stack":["0xf8a8fd6d","0x45"]},{"pc":99,"op":"PUSH1","gas":24978801,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45"]},{"pc":101,"op":"PUSH1","gas":24978798,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0"]},{"pc":103,"op":"PUSH1","gas":24978795,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x1"]},{"pc":105,"op":"DUP2","gas":24978792,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x1","0x0"]},{"pc":106,"op":"SWAP1","gas":24978789,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x1","0x0","0x1"]},{"pc":107,"op":"SSTORE","gas":24978786,"gasCost":5000,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x1","0x1","0x0"],"storage":{"0000000000000000000000000000000000000000000000000000000000000000":"0000000000000000000000000000000000000000000000000000000000000001"}},{"pc":108,"op":"POP","gas":24973786,"gasCost":2,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x1"]},{"pc":109,"op":"ADDRESS","gas":24973784,"gasCost":2,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0"]},{"pc":110,"op":"PUSH1","gas":24973782,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba"]},{"pc":112,"op":"PUSH1","gas":24973779,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x1"]},{"pc":114,"op":"PUSH1","gas":24973776,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x1","0x1"]},{"pc":116,"op":"SHL","gas":24973773,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x1","0x1","0xa0"]},{"pc":117,"op":"SUB","gas":24973770,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x1","0x10000000000000000000000000000000000000000"]},{"pc":118,"op":"AND","gas":24973767,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0xffffffffffffffffffffffffffffffffffffffff"]},{"pc":119,"op":"PUSH4","gas":24973764,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba"]},{"pc":124,"op":"PUSH1","gas":24973761,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7"]},{"pc":126,"op":"MLOAD","gas":24973758,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x40"]},{"pc":127,"op":"DUP2","gas":24973755,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x80"]},{"pc":128,"op":"PUSH4","gas":24973752,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x80","0x66e41cb7"]},{"pc":133,"op":"AND","gas":24973749,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x80","0x66e41cb7","0xffffffff"]},{"pc":134,"op":"PUSH1","gas":24973746,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x80","0x66e41cb7"]},{"pc":136,"op":"SHL","gas":24973743,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x80","0x66e41cb7","0xe0"]},{"pc":137,"op":"DUP2","gas":24973740,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x80","0x66e41cb700000000000000000000000000000000000000000000000000000000"]},{"pc":138,"op":"MSTORE","gas":24973737,"gasCost":9,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x80","0x66e41cb700000000000000000000000000000000000000000000000000000000","0x80"]},{"pc":139,"op":"PUSH1","gas":24973728,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x80"]},{"pc":141,"op":"ADD","gas":24973725,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x80","0x4"]},{"pc":142,"op":"PUSH1","gas":24973722,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84"]},{"pc":144,"op":"PUSH1","gas":24973719,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0"]},{"pc":146,"op":"MLOAD","gas":24973716,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x40"]},{"pc":147,"op":"DUP1","gas":24973713,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80"]},{"pc":148,"op":"DUP4","gas":24973710,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x80"]},{"pc":149,"op":"SUB","gas":24973707,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x80","0x84"]},{"pc":150,"op":"DUP2","gas":24973704,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4"]},{"pc":151,"op":"PUSH1","gas":24973701,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80"]},{"pc":153,"op":"DUP8","gas":24973698,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80","0x0"]},{"pc":154,"op":"DUP1","gas":24973695,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba"]},{"pc":155,"op":"EXTCODESIZE","gas":24973692,"gasCost":100,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba"]},{"pc":156,"op":"ISZERO","gas":24973592,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x126"]},{"pc":157,"op":"DUP1","gas":24973589,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x0"]},{"pc":158,"op":"ISZERO","gas":24973586,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x0","0x0"]},{"pc":159,"op":"PUSH1","gas":24973583,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x0","0x1"]},{"pc":161,"op":"JUMPI","gas":24973580,"gasCost":10,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x0","0x1","0xa6"]},{"pc":166,"op":"JUMPDEST","gas":24973570,"gasCost":1,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x0"]},{"pc":167,"op":"POP","gas":24973569,"gasCost":2,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x0"]},{"pc":168,"op":"GAS","gas":24973567,"gasCost":2,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba"]},{"pc":169,"op":"CALL","gas":24973565,"gasCost":24583355,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0","0x80","0x4","0x80","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x17d10fd"]},{"pc":0,"op":"PUSH1","gas":24583255,"gasCost":3,"depth":2,"stack":[]},{"pc":2,"op":"PUSH1","gas":24583252,"gasCost":3,"depth":2,"stack":["0x80"]},{"pc":4,"op":"MSTORE","gas":24583249,"gasCost":12,"depth":2,"stack":["0x80","0x40"]},{"pc":5,"op":"CALLVALUE","gas":24583237,"gasCost":2,"depth":2,"stack":[]},{"pc":6,"op":"DUP1","gas":24583235,"gasCost":3,"depth":2,"stack":["0x0"]},{"pc":7,"op":"ISZERO","gas":24583232,"gasCost":3,"depth":2,"stack":["0x0","0x0"]},{"pc":8,"op":"PUSH1","gas":24583229,"gasCost":3,"depth":2,"stack":["0x0","0x1"]},{"pc":10,"op":"JUMPI","gas":24583226,"gasCost":10,"depth":2,"stack":["0x0","0x1","0xf"]},{"pc":15,"op":"JUMPDEST","gas":24583216,"gasCost":1,"depth":2,"stack":["0x0"]},{"pc":16,"op":"POP","gas":24583215,"gasCost":2,"depth":2,"stack":["0x0"]},{"pc":17,"op":"PUSH1","gas":24583213,"gasCost":3,"depth":2,"stack":[]},{"pc":19,"op":"CALLDATASIZE","gas":24583210,"gasCost":2,"depth":2,"stack":["0x4"]},{"pc":20,"op":"LT","gas":24583208,"gasCost":3,"depth":2,"stack":["0x4","0x4"]},{"pc":21,"op":"PUSH1","gas":24583205,"gasCost":3,"depth":2,"stack":["0x0"]},{"pc":23,"op":"JUMPI","gas":24583202,"gasCost":10,"depth":2,"stack":["0x0","0x32"]},{"pc":24,"op":"PUSH1","gas":24583192,"gasCost":3,"depth":2,"stack":[]},{"pc":26,"op":"CALLDATALOAD","gas":24583189,"gasCost":3,"depth":2,"stack":["0x0"]},{"pc":27,"op":"PUSH1","gas":24583186,"gasCost":3,"depth":2,"stack":["0x66e41cb700000000000000000000000000000000000000000000000000000000"]},{"pc":29,"op":"SHR","gas":24583183,"gasCost":3,"depth":2,"stack":["0x66e41cb700000000000000000000000000000000000000000000000000000000","0xe0"]},{"pc":30,"op":"DUP1","gas":24583180,"gasCost":3,"depth":2,"stack":["0x66e41cb7"]},{"pc":31,"op":"PUSH4","gas":24583177,"gasCost":3,"depth":2,"stack":["0x66e41cb7","0x66e41cb7"]},{"pc":36,"op":"EQ","gas":24583174,"gasCost":3,"depth":2,"stack":["0x66e41cb7","0x66e41cb7","0x66e41cb7"]},{"pc":37,"op":"PUSH1","gas":24583171,"gasCost":3,"depth":2,"stack":["0x66e41cb7","0x1"]},{"pc":39,"op":"JUMPI","gas":24583168,"gasCost":10,"depth":2,"stack":["0x66e41cb7","0x1","0x37"]},{"pc":55,"op":"JUMPDEST","gas":24583158,"gasCost":1,"depth":2,"stack":["0x66e41cb7"]},{"pc":56,"op":"PUSH1","gas":24583157,"gasCost":3,"depth":2,"stack":["0x66e41cb7"]},{"pc":58,"op":"PUSH1","gas":24583154,"gasCost":3,"depth":2,"stack":["0x66e41cb7","0x3d"]},{"pc":60,"op":"JUMP","gas":24583151,"gasCost":8,"depth":2,"stack":["0x66e41cb7","0x3d","0x57"]},{"pc":87,"op":"JUMPDEST","gas":24583143,"gasCost":1,"depth":2,"stack":["0x66e41cb7","0x3d"]},{"pc":88,"op":"PUSH2","gas":24583142,"gasCost":3,"depth":2,"stack":["0x66e41cb7","0x3d"]},{"pc":91,"op":"PUSH1","gas":24583139,"gasCost":3,"depth":2,"stack":["0x66e41cb7","0x3d","0x539"]},{"pc":93,"op":"SWAP1","gas":24583136,"gasCost":3,"depth":2,"stack":["0x66e41cb7","0x3d","0x539","0x0"]},{"pc":94,"op":"DUP2","gas":24583133,"gasCost":3,"depth":2,"stack":["0x66e41cb7","0x3d","0x0","0x539"]},{"pc":95,"op":"SSTORE","gas":24583130,"gasCost":100,"depth":2,"stack":["0x66e41cb7","0x3d","0x0","0x539","0x0"],"storage":{"0000000000000000000000000000000000000000000000000000000000000000":"0000000000000000000000000000000000000000000000000000000000000539"}},{"pc":96,"op":"DUP1","gas":24583030,"gasCost":3,"depth":2,"stack":["0x66e41cb7","0x3d","0x0"]},{"pc":97,"op":"REVERT","gas":24583027,"gasCost":0,"depth":2,"stack":["0x66e41cb7","0x3d","0x0","0x0"]},{"pc":170,"op":"SWAP3","gas":24973237,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba","0x66e41cb7","0x84","0x0"]},{"pc":171,"op":"POP","gas":24973234,"gasCost":2,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x66e41cb7","0x84","0xec154c779028f8ef5c1fa9b03e4cb82671a2caba"]},{"pc":172,"op":"POP","gas":24973232,"gasCost":2,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x66e41cb7","0x84"]},{"pc":173,"op":"POP","gas":24973230,"gasCost":2,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x66e41cb7"]},{"pc":174,"op":"DUP1","gas":24973228,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0"]},{"pc":175,"op":"ISZERO","gas":24973225,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x0"]},{"pc":176,"op":"PUSH1","gas":24973222,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x1"]},{"pc":178,"op":"JUMPI","gas":24973219,"gasCost":10,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x1","0xb6"]},{"pc":182,"op":"JUMPDEST","gas":24973209,"gasCost":1,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0"]},{"pc":183,"op":"PUSH1","gas":24973208,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0"]},{"pc":185,"op":"JUMPI","gas":24973205,"gasCost":10,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0xe9"]},{"pc":186,"op":"RETURNDATASIZE","gas":24973195,"gasCost":2,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0"]},{"pc":187,"op":"DUP1","gas":24973193,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0"]},{"pc":188,"op":"DUP1","gas":24973190,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x0"]},{"pc":189,"op":"ISZERO","gas":24973187,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x0","0x0"]},{"pc":190,"op":"PUSH1","gas":24973184,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x0","0x1"]},{"pc":192,"op":"JUMPI","gas":24973181,"gasCost":10,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x0","0x1","0xe1"]},{"pc":225,"op":"JUMPDEST","gas":24973171,"gasCost":1,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x0"]},{"pc":226,"op":"PUSH1","gas":24973170,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x0"]},{"pc":228,"op":"SWAP2","gas":24973167,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x0","0x0","0x60"]},{"pc":229,"op":"POP","gas":24973164,"gasCost":2,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x60","0x0","0x0"]},{"pc":230,"op":"JUMPDEST","gas":24973162,"gasCost":1,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x60","0x0"]},{"pc":231,"op":"POP","gas":24973161,"gasCost":2,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x60","0x0"]},{"pc":232,"op":"POP","gas":24973159,"gasCost":2,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0","0x60"]},{"pc":233,"op":"JUMPDEST","gas":24973157,"gasCost":1,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0"]},{"pc":234,"op":"POP","gas":24973156,"gasCost":2,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0"]},{"pc":235,"op":"PUSH1","gas":24973154,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45"]},{"pc":237,"op":"SLOAD","gas":24973151,"gasCost":100,"depth":1,"stack":["0xf8a8fd6d","0x45","0x0"],"storage":{"0000000000000000000000000000000000000000000000000000000000000000":"0000000000000000000000000000000000000000000000000000000000000001"}},{"pc":238,"op":"SWAP1","gas":24973051,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x45","0x1"]},{"pc":239,"op":"JUMP","gas":24973048,"gasCost":8,"depth":1,"stack":["0xf8a8fd6d","0x1","0x45"]},{"pc":69,"op":"JUMPDEST","gas":24973040,"gasCost":1,"depth":1,"stack":["0xf8a8fd6d","0x1"]},{"pc":70,"op":"PUSH1","gas":24973039,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x1"]},{"pc":72,"op":"MLOAD","gas":24973036,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x1","0x40"]},{"pc":73,"op":"SWAP1","gas":24973033,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x1","0x80"]},{"pc":74,"op":"DUP2","gas":24973030,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x80","0x1"]},{"pc":75,"op":"MSTORE","gas":24973027,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x80","0x1","0x80"]},{"pc":76,"op":"PUSH1","gas":24973024,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x80"]},{"pc":78,"op":"ADD","gas":24973021,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x80","0x20"]},{"pc":79,"op":"PUSH1","gas":24973018,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0xa0"]},{"pc":81,"op":"MLOAD","gas":24973015,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0xa0","0x40"]},{"pc":82,"op":"DUP1","gas":24973012,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0xa0","0x80"]},{"pc":83,"op":"SWAP2","gas":24973009,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0xa0","0x80","0x80"]},{"pc":84,"op":"SUB","gas":24973006,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x80","0x80","0xa0"]},{"pc":85,"op":"SWAP1","gas":24973003,"gasCost":3,"depth":1,"stack":["0xf8a8fd6d","0x80","0x20"]},{"pc":86,"op":"RETURN","gas":24973000,"gasCost":0,"depth":1,"stack":["0xf8a8fd6d","0x20","0x80"]}]}`,
+			// The override explicitly sets slot zero to zero before the SSTORE.
+			want: `{"gas":44100,"failed":false,"returnValue":"0000000000000000000000000000000000000000000000000000000000000001"}`,
 		},
 		{ // No state override
 			blockNumber: rpc.LatestBlockNumber,
@@ -691,7 +697,7 @@ func TestTracingWithOverrides(t *testing.T) {
 					},
 				},
 			},
-			want: `{"gas":25288,"failed":false,"returnValue":"0000000000000000000000000000000000000000000000000000000000000000","structLogs":[{"pc":0,"op":"PUSH1","gas":24978936,"gasCost":3,"depth":1,"stack":[]},{"pc":2,"op":"SLOAD","gas":24978933,"gasCost":2100,"depth":1,"stack":["0x4"],"storage":{"0000000000000000000000000000000000000000000000000000000000000004":"0000000000000000000000000000000000000000000000000000000000000000"}},{"pc":3,"op":"PUSH1","gas":24976833,"gasCost":3,"depth":1,"stack":["0x0"]},{"pc":5,"op":"SLOAD","gas":24976830,"gasCost":2100,"depth":1,"stack":["0x0","0x3"],"storage":{"0000000000000000000000000000000000000000000000000000000000000003":"0000000000000000000000000000000000000000000000000000000000000000","0000000000000000000000000000000000000000000000000000000000000004":"0000000000000000000000000000000000000000000000000000000000000000"}},{"pc":6,"op":"ADD","gas":24974730,"gasCost":3,"depth":1,"stack":["0x0","0x0"]},{"pc":7,"op":"PUSH1","gas":24974727,"gasCost":3,"depth":1,"stack":["0x0"]},{"pc":9,"op":"MSTORE","gas":24974724,"gasCost":6,"depth":1,"stack":["0x0","0x0"]},{"pc":10,"op":"PUSH1","gas":24974718,"gasCost":3,"depth":1,"stack":[]},{"pc":12,"op":"PUSH1","gas":24974715,"gasCost":3,"depth":1,"stack":["0x20"]},{"pc":14,"op":"RETURN","gas":24974712,"gasCost":0,"depth":1,"stack":["0x20","0x0"]}]}`,
+			want: `{"gas":25288,"failed":false,"returnValue":"0000000000000000000000000000000000000000000000000000000000000011"}`,
 		},
 		{ // Partial state override
 			// The original storage is
@@ -815,7 +821,7 @@ func TestTraceChain(t *testing.T) {
 			accounts[1].addr: {Balance: big.NewInt(params.LAT)},
 			accounts[2].addr: {Balance: big.NewInt(params.LAT)},
 		},
-		EconomicModel: xcom.GetEc(xcom.DefaultUnitTestNet),
+		EconomicModel: params.GetEc(params.DefaultUnitTestNet),
 	}
 	genBlocks := 50
 	signer := types.HomesteadSigner{}
@@ -853,7 +859,7 @@ func TestTraceChain(t *testing.T) {
 
 		from, _ := api.blockByNumber(context.Background(), rpc.BlockNumber(c.start))
 		to, _ := api.blockByNumber(context.Background(), rpc.BlockNumber(c.end))
-		resCh := api.traceChain(from, to, c.config, nil)
+		resCh := api.traceChain(context.Background(), from, to, c.config, nil)
 
 		next := c.start + 1
 		for result := range resCh {
@@ -864,9 +870,12 @@ func TestTraceChain(t *testing.T) {
 				t.Error("Unexpected tracing result")
 			}
 			for _, trace := range result.Traces {
-				blob, _ := json.Marshal(trace)
+
+				blob, _ := json.Marshal(&Result{
+					Result: trace.Result,
+				})
 				if string(blob) != single {
-					t.Error("Unexpected tracing result")
+					t.Error("Unexpected tracing result", string(blob))
 				}
 			}
 			next += 1

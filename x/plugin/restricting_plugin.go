@@ -22,7 +22,10 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/PlatONnetwork/PlatON-Go/params"
+
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/common/hawkingaudit"
 	"github.com/PlatONnetwork/PlatON-Go/common/hexutil"
 	"github.com/PlatONnetwork/PlatON-Go/common/vm"
 	"github.com/PlatONnetwork/PlatON-Go/core/snapshotdb"
@@ -100,7 +103,7 @@ func (rp *RestrictingPlugin) mergeAmount(state xcom.StateDB, blockNum uint64, bl
 
 	planMap := make(map[uint64]*big.Int, restricting.RestrictTxPlanSize)
 
-	minimumAmount, err := gov.GovernRestrictingMinimumAmount(blockNum, blockHash)
+	minimumAmount, err := gov.NewGov(rp.db).GovernRestrictingMinimumAmount(blockNum, blockHash)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -175,19 +178,19 @@ func (rp *RestrictingPlugin) InitGenesisRestrictingPlans(genesisDataCollector *c
 
 	//initial release from genesis restricting plans(62215742LAT)
 	initialRelease := new(big.Int).Mul(big.NewInt(62215742), big.NewInt(1e18))
-	statedb.SubBalance(xcom.CDFAccount(), initialRelease)
+	statedb.SubBalance(params.CDFAccount(), initialRelease)
 	statedb.AddBalance(vm.RewardManagerPoolAddr, initialRelease)
 
 	//stats:创世块，需要从基金账户，预先拨付资金到激励池。后端根据此数据，进行相关账户修改。
-	genesisDataCollector.AddInitFundItem(xcom.CDFAccount(), vm.RewardManagerPoolAddr, initialRelease)
+	genesisDataCollector.AddInitFundItem(params.CDFAccount(), vm.RewardManagerPoolAddr, initialRelease)
 
 	//transfer 259096239LAT from CDFAccount to vm.RestrictingContractAddr
 	totalRestrictingPlan := new(big.Int).Mul(big.NewInt(259096239), big.NewInt(1e18))
-	statedb.SubBalance(xcom.CDFAccount(), totalRestrictingPlan)
+	statedb.SubBalance(params.CDFAccount(), totalRestrictingPlan)
 	statedb.AddBalance(vm.RestrictingContractAddr, totalRestrictingPlan)
 
 	//stats:收集创世块的锁仓计划，后端和处理普通锁仓计划一样处理账户（先要把plans中的金额累计）
-	genesisDataCollector.AddRestrictingCreateItem(xcom.CDFAccount(), vm.RewardManagerPoolAddr, genesisAllowancePlans)
+	genesisDataCollector.AddRestrictingCreateItem(params.CDFAccount(), vm.RewardManagerPoolAddr, genesisAllowancePlans)
 
 	if err := rp.updateGenesisRestrictingPlans(genesisAllowancePlans, statedb); nil != err {
 		return err
@@ -427,6 +430,7 @@ func (rp *RestrictingPlugin) ReturnLockFunds(account common.Address, amount *big
 		return restricting.ErrStakingAmountInvalid
 	}
 
+	before := unscheduledRestrictingPrincipal(state, &restrictInfo)
 	rp.transferAmount(state, vm.StakingContractAddr, vm.RestrictingContractAddr, amount)
 	//如果存在NeedRelease，意味着锁仓合约中有需要立即释放给用户的金额,我们需要优先把NeedRelease余额回退给用户
 	if restrictInfo.NeedRelease.Cmp(common.Big0) > 0 {
@@ -443,6 +447,7 @@ func (rp *RestrictingPlugin) ReturnLockFunds(account common.Address, amount *big
 		}
 	}
 	restrictInfo.AdvanceAmount.Sub(restrictInfo.AdvanceAmount, amount)
+	auditRestrictingPrincipal(state, account, "return_lock_funds", &restrictInfo, before)
 	// save restricting account info
 	if restrictInfo.AdvanceAmount.Cmp(common.Big0) == 0 &&
 		len(restrictInfo.ReleaseList) == 0 && restrictInfo.CachePlanAmount.Cmp(common.Big0) == 0 {
@@ -582,6 +587,7 @@ func (rp *RestrictingPlugin) releaseRestricting(blockNumber uint64, epoch uint64
 		releaseAmountKey, releaseAmount := rp.getReleaseAmount(state, epoch, account)
 		rp.log.Debug("Call releaseRestricting: begin to release record", "index", index, "account", account,
 			"restrictInfo", restrictInfo, "releaseAmount", releaseAmount)
+		before := unscheduledRestrictingPrincipal(state, &restrictInfo)
 
 		//if NeedRelease>0,CachePlanAmount = AdvanceAmount
 		if restrictInfo.NeedRelease.Cmp(common.Big0) > 0 {
@@ -620,6 +626,7 @@ func (rp *RestrictingPlugin) releaseRestricting(blockNumber uint64, epoch uint64
 		// In general, the first epoch is released first.
 		// info.ReleaseList = info.ReleaseList[1:]
 		restrictInfo.RemoveEpoch(epoch)
+		auditRestrictingPrincipal(state, account, "release_restricting", &restrictInfo, before)
 
 		if restrictInfo.CachePlanAmount.Cmp(common.Big0) == 0 {
 			if restrictInfo.NeedRelease.Cmp(common.Big0) == 0 || len(restrictInfo.ReleaseList) == 0 {
@@ -637,6 +644,32 @@ func (rp *RestrictingPlugin) releaseRestricting(blockNumber uint64, epoch uint64
 	state.SetState(vm.RestrictingContractAddr, releaseEpochKey, []byte{})
 	rp.log.Info("Call releaseRestricting finish", "epoch", epoch, "records", numbers)
 	return nil
+}
+
+func unscheduledRestrictingPrincipal(state xcom.StateDB, info *restricting.RestrictingInfo) *big.Int {
+	if !hawkingaudit.Enabled(state) || len(info.ReleaseList) != 0 || info.NeedRelease.Sign() != 0 ||
+		info.CachePlanAmount.Cmp(info.AdvanceAmount) <= 0 {
+		return nil
+	}
+	return new(big.Int).Sub(info.CachePlanAmount, info.AdvanceAmount)
+}
+
+func auditRestrictingPrincipal(state xcom.StateDB, account common.Address, operation string, info *restricting.RestrictingInfo, before *big.Int) {
+	free := unscheduledRestrictingPrincipal(state, info)
+	if free == nil {
+		return
+	}
+	increase := new(big.Int).Set(free)
+	if before != nil {
+		increase.Sub(increase, before)
+	}
+	if increase.Sign() > 0 {
+		hawkingaudit.Record(state, hawkingaudit.Event{
+			Kind: "restricting_principal_without_schedule", Operation: operation,
+			Account: account.Hex(), Contract: vm.RestrictingContractAddr.Hex(),
+			Amount: free.String(), Discrepancy: increase.String(),
+		})
+	}
 }
 
 func (rp *RestrictingPlugin) getRestrictingInfoToReturn(account common.Address, state xcom.StateDB) (*restricting.Result, *common.BizError) {

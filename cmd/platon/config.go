@@ -207,6 +207,9 @@ func makeFullNode(ctx *cli.Context) (*node.Node, ethapi.Backend) {
 	snapshotdb.SetDBPathWithNode(stack.ResolvePath(snapshotdb.DBPath))
 	statsdb.SetDBPath(stack.ResolvePath(statsdb.DBPath))
 
+	snapshotdb.SetEnableArchiveWithNode(cfg.Eth.SnapshotArchive)
+	snapshotdb.SetArchiveTrieOversizeThreshold(cfg.Eth.SnapshotArchiveTrieOversizeThreshold)
+	snapshotdb.SetArchiveDatabaseCache(cfg.Eth.SnapshotArchiveDatabaseCache)
 	backend, eth := utils.RegisterEthService(stack, &cfg.Eth)
 	// Warn users to migrate if they have a legacy freezer format.
 	if eth != nil && !ctx.IsSet(utils.IgnoreLegacyReceiptsFlag.Name) {

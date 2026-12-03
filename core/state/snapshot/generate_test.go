@@ -17,12 +17,17 @@
 package snapshot
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
+	"sort"
 	"testing"
 	"time"
 
+	"github.com/VictoriaMetrics/fastcache"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/sha3"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
@@ -71,9 +76,125 @@ func TestGeneration(t *testing.T) {
 	checkSnapRoot(t, snap, root)
 
 	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	snap.stopGeneration()
+}
+
+func TestSnapshotCapReportsGeneratorWriteError(t *testing.T) {
+	helper := newHelper()
+	t.Cleanup(func() { helper.diskdb.Close() })
+	helper.addTrieAccount("account", &Account{Balance: big.NewInt(1), Root: emptyRoot.Bytes(), CodeHash: emptyCode.Bytes()})
+	root := helper.Commit()
+	writeErr := errors.New("snapshot batch write failed")
+	base := &diskLayer{root: root, triedb: helper.triedb, genMarker: []byte{}, cache: fastcache.New(1024 * 1024)}
+	base.diskdb = &generatorWriteErrorDB{
+		KeyValueStore: helper.diskdb,
+		beforeBatch:   func() { <-base.genAbort },
+		err:           writeErr,
+	}
+	base.startGeneration(nil)
+
+	next := common.Hash{1}
+	tree := &Tree{layers: map[common.Hash]snapshot{
+		root: base,
+		next: newDiffLayer(base, next, nil, nil, nil),
+	}}
+	result := make(chan error, 1)
+	go func() { result <- tree.Cap(next, 0) }()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, writeErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Cap did not return after the generator write failed")
+	}
+	require.Equal(t, root, tree.DiskRoot())
+	require.NotNil(t, tree.Snapshot(next))
+	require.Empty(t, base.genMarker)
+}
+
+type generatorWriteErrorDB struct {
+	ethdb.KeyValueStore
+	beforeBatch func()
+	err         error
+}
+
+func (db *generatorWriteErrorDB) NewBatch() ethdb.Batch {
+	db.beforeBatch()
+	return generatorWriteErrorBatch{Batch: db.KeyValueStore.NewBatch(), err: db.err}
+}
+
+type generatorWriteErrorBatch struct {
+	ethdb.Batch
+	err error
+}
+
+func (batch generatorWriteErrorBatch) Write() error { return batch.err }
+
+func TestSnapshotRepairCheckpointAcrossCap(t *testing.T) {
+	helper := newHelper()
+	t.Cleanup(func() { helper.diskdb.Close() })
+	keys := []string{"first", "second", "third"}
+	sort.Slice(keys, func(i, j int) bool {
+		return bytes.Compare(hashData([]byte(keys[i])).Bytes(), hashData([]byte(keys[j])).Bytes()) < 0
+	})
+	slots := make([]common.Hash, len(keys))
+	for i, key := range keys {
+		slots[i] = hashData([]byte(key))
+	}
+	values := []string{"value one", "value two", "value three"}
+	const name = "account"
+	account := hashData([]byte(name))
+	data := &Account{Balance: big.NewInt(1), CodeHash: emptyCode.Bytes()}
+	data.Root = helper.makeStorageTrie(common.Hash{}, account, keys, values, true)
+	helper.addAccount(name, data)
+	root := helper.Commit()
+	rawdb.WriteSnapshotRoot(helper.diskdb, root)
+
+	// Persist two verified slots in the same batch as the interruption marker.
+	base := &diskLayer{
+		root: root, diskdb: helper.diskdb, triedb: helper.triedb, genAbort: make(chan struct{}),
+		storageRepairs: map[common.Hash]struct{}{account: {}},
+	}
+	close(base.genAbort)
+	stats := &generatorStats{start: time.Now()}
+	ctx := newGeneratorContext(stats, helper.diskdb, account[:], account[:])
+	ctx.repairing = true
+	for i := range slots[:2] {
+		rawdb.WriteStorageSnapshot(ctx.batch, account, slots[i], []byte(values[i]))
+	}
+	marker := append(account.Bytes(), slots[1][:]...)
+	require.ErrorIs(t, base.checkAndFlush(ctx, marker), errGenerationStopped)
+	ctx.close()
+
+	config := Config{CacheSize: 1, NoBuild: true}
+	tree, err := New(config, helper.diskdb, helper.triedb, root)
+	require.NoError(t, err)
+	require.Equal(t, marker, tree.Snapshot(root).(*diskLayer).repairMarker)
+
+	// Capping a newer root applies an edit before the saved marker.
+	helper.accTrie, err = trie.NewStateTrie(trie.StateTrieID(root), helper.triedb)
+	require.NoError(t, err)
+	helper.nodes = trie.NewMergedNodeSet()
+	values[0] = "edited value"
+	data.Root = helper.makeStorageTrie(root, account, keys, values, true)
+	helper.addTrieAccount(name, data)
+	next := helper.Commit()
+	blob, err := rlp.EncodeToBytes(data)
+	require.NoError(t, err)
+	require.NoError(t, tree.Update(next, root, nil,
+		map[common.Hash][]byte{account: blob},
+		map[common.Hash]map[common.Hash][]byte{account: {slots[0]: []byte(values[0])}},
+	))
+	require.NoError(t, tree.Cap(next, 0))
+
+	tree, err = New(config, helper.diskdb, helper.triedb, next)
+	require.NoError(t, err)
+	disk := tree.Snapshot(next).(*diskLayer)
+	require.Equal(t, marker, disk.repairMarker)
+	stats = &generatorStats{start: time.Now()}
+	require.NoError(t, disk.repairStorage(stats))
+	require.EqualValues(t, 1, stats.slots)
+	require.Empty(t, disk.repairMarker)
+	require.NoError(t, tree.Verify(next))
 }
 
 // Tests that snapshot generation with existent flat state.
@@ -107,9 +228,7 @@ func TestGenerateExistentState(t *testing.T) {
 	checkSnapRoot(t, snap, root)
 
 	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	snap.stopGeneration()
 }
 
 func checkSnapRoot(t *testing.T, snap *diskLayer, trieRoot common.Hash) {
@@ -314,9 +433,7 @@ func TestGenerateExistentStateWithWrongStorage(t *testing.T) {
 	}
 	checkSnapRoot(t, snap, root)
 	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	snap.stopGeneration()
 }
 
 // Tests that snapshot generation with existent flat state, where the flat state
@@ -372,9 +489,7 @@ func TestGenerateExistentStateWithWrongAccounts(t *testing.T) {
 	checkSnapRoot(t, snap, root)
 
 	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	snap.stopGeneration()
 }
 
 // Tests that snapshot generation errors out correctly in case of a missing trie
@@ -398,16 +513,12 @@ func TestGenerateCorruptAccountTrie(t *testing.T) {
 	snap := generateSnapshot(helper.diskdb, helper.triedb, 16, common.HexToHash("0xa04693ea110a31037fb5ee814308a6f1d76bdab0b11676bdf4541d2de55ba978"))
 	select {
 	case <-snap.genPending:
-		// Snapshot generation succeeded
-		t.Errorf("Snapshot generated against corrupt account trie")
-
-	case <-time.After(time.Second):
-		// Not generated fast enough, hopefully blocked inside on missing trie node fail
+	case <-time.After(3 * time.Second):
+		t.Fatal("Snapshot generator did not exit")
 	}
-	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	_, err := snap.stopGeneration()
+	require.ErrorIs(t, err, errMissingTrie)
+	require.NotNil(t, snap.genMarker)
 }
 
 // Tests that snapshot generation errors out correctly in case of a missing root
@@ -433,16 +544,12 @@ func TestGenerateMissingStorageTrie(t *testing.T) {
 	snap := generateSnapshot(helper.diskdb, helper.triedb, 16, root)
 	select {
 	case <-snap.genPending:
-		// Snapshot generation succeeded
-		t.Errorf("Snapshot generated against corrupt storage trie")
-
-	case <-time.After(time.Second):
-		// Not generated fast enough, hopefully blocked inside on missing trie node fail
+	case <-time.After(3 * time.Second):
+		t.Fatal("Snapshot generator did not exit")
 	}
-	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	_, err := snap.stopGeneration()
+	require.ErrorIs(t, err, errMissingTrie)
+	require.NotNil(t, snap.genMarker)
 }
 
 // Tests that snapshot generation errors out correctly in case of a missing trie
@@ -467,16 +574,13 @@ func TestGenerateCorruptStorageTrie(t *testing.T) {
 	snap := generateSnapshot(helper.diskdb, helper.triedb, 16, root)
 	select {
 	case <-snap.genPending:
-		// Snapshot generation succeeded
-		t.Errorf("Snapshot generated against corrupt storage trie")
-
-	case <-time.After(time.Second):
-		// Not generated fast enough, hopefully blocked inside on missing trie node fail
+	case <-time.After(3 * time.Second):
+		t.Fatal("Snapshot generator did not exit")
 	}
-	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	_, err := snap.stopGeneration()
+	var missing *trie.MissingNodeError
+	require.ErrorAs(t, err, &missing)
+	require.NotNil(t, snap.genMarker)
 }
 
 // Tests that snapshot generation when an extra account with storage exists in the snap state.
@@ -534,9 +638,7 @@ func TestGenerateWithExtraAccounts(t *testing.T) {
 	checkSnapRoot(t, snap, root)
 
 	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	snap.stopGeneration()
 	// If we now inspect the snap db, there should exist no extraneous storage items
 	if data := rawdb.ReadStorageSnapshot(helper.triedb.DiskDB(), hashData([]byte("acc-2")), hashData([]byte("b-key-1"))); data != nil {
 		t.Fatalf("expected slot to be removed, got %v", string(data))
@@ -591,9 +693,7 @@ func TestGenerateWithManyExtraAccounts(t *testing.T) {
 	}
 	checkSnapRoot(t, snap, root)
 	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	snap.stopGeneration()
 }
 
 // Tests this case
@@ -635,9 +735,7 @@ func TestGenerateWithExtraBeforeAndAfter(t *testing.T) {
 	}
 	checkSnapRoot(t, snap, root)
 	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	snap.stopGeneration()
 }
 
 // TestGenerateWithMalformedSnapdata tests what happes if we have some junk
@@ -670,9 +768,7 @@ func TestGenerateWithMalformedSnapdata(t *testing.T) {
 	}
 	checkSnapRoot(t, snap, root)
 	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	snap.stopGeneration()
 	// If we now inspect the snap db, there should exist no extraneous storage items
 	if data := rawdb.ReadStorageSnapshot(helper.diskdb, hashData([]byte("acc-2")), hashData([]byte("b-key-1"))); data != nil {
 		t.Fatalf("expected slot to be removed, got %v", string(data))
@@ -702,9 +798,7 @@ func TestGenerateFromEmptySnap(t *testing.T) {
 	}
 	checkSnapRoot(t, snap, root)
 	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	snap.stopGeneration()
 }
 
 // Tests that snapshot generation with existent flat state, where the flat state
@@ -748,9 +842,7 @@ func TestGenerateWithIncompleteStorage(t *testing.T) {
 	}
 	checkSnapRoot(t, snap, root)
 	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	snap.stopGeneration()
 }
 
 func incKey(key []byte) []byte {
@@ -839,9 +931,7 @@ func TestGenerateCompleteSnapshotWithDanglingStorage(t *testing.T) {
 	checkSnapRoot(t, snap, root)
 
 	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	snap.stopGeneration()
 }
 
 // Tests that snapshot generation with dangling storages. Dangling storage means
@@ -871,7 +961,5 @@ func TestGenerateBrokenSnapshotWithDanglingStorage(t *testing.T) {
 	checkSnapRoot(t, snap, root)
 
 	// Signal abortion to the generator and wait for it to tear down
-	stop := make(chan *generatorStats)
-	snap.genAbort <- stop
-	<-stop
+	snap.stopGeneration()
 }

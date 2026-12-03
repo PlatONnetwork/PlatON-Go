@@ -22,9 +22,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/PlatONnetwork/PlatON-Go/common"
 	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/evidence"
+	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/fetcher"
+	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/network"
 	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/protocols"
+	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/rules"
+	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/state"
+	ctypes "github.com/PlatONnetwork/PlatON-Go/consensus/cbft/types"
+	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/utils"
+	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/validator"
 	"github.com/PlatONnetwork/PlatON-Go/core/types"
+	"github.com/PlatONnetwork/PlatON-Go/log"
 )
 
 type ViewChangeTestSuite struct {
@@ -280,6 +291,80 @@ func TestViewChangeViewNumberLead(t *testing.T) {
 	}
 	if suit.view.secondProposer().state.ViewChangeLen() != 0 {
 		t.Fatalf("fail,secondProposer viewChangeLen %d", suit.view.secondProposer().state.ViewChangeLen())
+	}
+}
+
+func TestViewChangeFetchAcrossEpoch(t *testing.T) {
+	const epoch = state.DefaultEpoch
+	_, keys, validators := GenerateCbftNode(4)
+	base := NewBlock(common.Hash{}, 0)
+	missing := NewBlock(base.Hash(), 1)
+	votes := make(map[uint32]*protocols.PrepareVote)
+	for i, key := range keys {
+		votes[uint32(i)] = mockPrepareVote(key, epoch, 0, 0, uint32(i), missing.Hash(), missing.NumberU64(), nil)
+	}
+	qc := mockPrepareQC(uint32(len(validators)), votes)
+	require.NotNil(t, qc)
+	invalidQC := *qc
+	invalidQC.Signature = ctypes.Signature{}
+	malformedQC := *qc
+	malformedQC.ValidatorSet = &utils.BitArray{Bits: qc.ValidatorSet.Size()}
+	for _, test := range []struct {
+		name        string
+		msgEpoch    uint64
+		poolEpoch   uint64
+		qc          *ctypes.QuorumCert
+		wantFetch   bool
+		badViewSign bool
+	}{
+		{name: "next epoch with current QC", msgEpoch: epoch + 1, poolEpoch: epoch, qc: qc, wantFetch: true},
+		{name: "invalid current QC", msgEpoch: epoch + 1, poolEpoch: epoch, qc: &invalidQC},
+		{name: "malformed current QC bitmap", msgEpoch: epoch + 1, poolEpoch: epoch, qc: &malformedQC},
+		{name: "missing QC", msgEpoch: epoch + 1, poolEpoch: epoch},
+		{name: "distant epoch", msgEpoch: epoch + 2, poolEpoch: epoch, qc: qc},
+		{name: "known next epoch requires a valid signature", msgEpoch: epoch + 1, poolEpoch: epoch + 1, qc: qc, badViewSign: true},
+		{name: "same epoch with a valid signature", msgEpoch: epoch, poolEpoch: epoch, qc: qc, wantFetch: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			view := state.NewViewState(10000, nil)
+			view.ResetView(epoch, 0)
+			view.SetHighestQCBlock(base)
+			pool := validator.NewValidatorPool(validator.NewStaticAgency(validators), 0, test.poolEpoch, validators[0].Node.ID())
+			engine := &Cbft{
+				state:         view,
+				validatorPool: pool,
+				safetyRules:   rules.NewSafetyRules(view, nil, nil, pool),
+				fetcher:       fetcher.NewFetcher(),
+				log:           log.New(),
+			}
+			engine.network = network.NewEngineManger(engine)
+			engine.fetcher.Start()
+			t.Cleanup(engine.fetcher.Stop)
+
+			msg := mockViewChange(keys[0], test.msgEpoch, 1, missing.Hash(), missing.NumberU64(), 0, test.qc)
+			if test.badViewSign {
+				msg.Signature = ctypes.Signature{}
+			}
+			err := engine.OnViewChange("peer", msg)
+			require.Error(t, err)
+			if test.badViewSign {
+				require.IsType(t, authFailedError{}, err)
+			}
+			require.Equal(t, uint64(epoch), view.Epoch())
+			require.Zero(t, view.ViewChangeLen())
+
+			// The fetcher registers tasks asynchronously. Wait until a task
+			// enqueued after OnViewChange has been registered and removed.
+			engine.fetcher.AddTask("barrier", func(ctypes.Message) bool { return true }, func(ctypes.Message) {}, nil)
+			require.Eventually(t, func() bool {
+				return engine.fetcher.MatchTask("barrier", &protocols.QCBlockList{})
+			}, time.Second, 5*time.Millisecond)
+			if test.wantFetch {
+				require.Equal(t, 1, engine.fetcher.Len())
+			} else {
+				require.Zero(t, engine.fetcher.Len())
+			}
+		})
 	}
 }
 

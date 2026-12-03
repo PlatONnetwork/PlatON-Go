@@ -17,6 +17,7 @@
 package params
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"sync"
@@ -115,7 +116,7 @@ var (
 		EinsteinBlock:   big.NewInt(1),
 		HubbleBlock:     big.NewInt(1),
 		PauliBlock:      big.NewInt(1),
-		DiracBlock:      big.NewInt(1),
+		HawkingBlock:    big.NewInt(1),
 		Cbft: &CbftConfig{
 			InitialNodes:  ConvertNodeUrl(initialTestnetConsensusNodes),
 			Amount:        10,
@@ -145,7 +146,7 @@ var (
 		EinsteinBlock:   big.NewInt(0),
 		HubbleBlock:     big.NewInt(0),
 		PauliBlock:      big.NewInt(0),
-		DiracBlock:      big.NewInt(0),
+		HawkingBlock:    big.NewInt(0),
 		Cbft: &CbftConfig{
 			Period: 3,
 		},
@@ -194,7 +195,7 @@ type ChainConfig struct {
 	EinsteinBlock   *big.Int `json:"einsteinBlock,omitempty"`
 	HubbleBlock     *big.Int `json:"hubbleBlock,omitempty"`
 	PauliBlock      *big.Int `json:"pauliBlock,omitempty"`
-	DiracBlock      *big.Int `json:"diracBlock,omitempty"`
+	HawkingBlock    *big.Int `json:"hawkingBlock,omitempty"`
 
 	// Various consensus engines
 	Cbft *CbftConfig `json:"cbft,omitempty"`
@@ -208,6 +209,34 @@ func (c *ChainConfig) Test() bool {
 	return c.test
 }
 
+// UnmarshalJSON also accepts the historical name of the Hawking height.
+func (c *ChainConfig) UnmarshalJSON(data []byte) error {
+	type chainConfigJSON ChainConfig
+	fields := struct {
+		*chainConfigJSON
+		HawkingBlock json.RawMessage `json:"hawkingBlock"`
+		DiracBlock   json.RawMessage `json:"diracBlock"`
+	}{chainConfigJSON: (*chainConfigJSON)(c)}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	height := fields.HawkingBlock
+	if height == nil {
+		height = fields.DiracBlock
+	}
+	if height != nil {
+		return json.Unmarshal(height, &c.HawkingBlock)
+	}
+	return nil
+}
+
+func (c *ChainConfig) InnerAdminAddress() common.Address {
+	if c == nil || c.Cbft == nil {
+		return common.Address{}
+	}
+	return c.Cbft.InnerAdmin
+}
+
 // String implements the fmt.Stringer interface.
 func (c *ChainConfig) String() string {
 	var engine interface{}
@@ -217,7 +246,7 @@ func (c *ChainConfig) String() string {
 	default:
 		engine = "unknown"
 	}
-	return fmt.Sprintf("{ChainID: %v  PIP7ChainID: %v EIP155: %v Copernicus: %v newton: %v einstein: %v  hubble: %v Pauli: %v Dirac: %v Engine: %v }",
+	return fmt.Sprintf("{ChainID: %v  PIP7ChainID: %v EIP155: %v Copernicus: %v newton: %v einstein: %v  hubble: %v Pauli: %v Hawking: %v Engine: %v }",
 		c.ChainID,
 		c.PIP7ChainID,
 		c.EIP155Block,
@@ -226,7 +255,7 @@ func (c *ChainConfig) String() string {
 		c.EinsteinBlock,
 		c.HubbleBlock,
 		c.PauliBlock,
-		c.DiracBlock,
+		c.HawkingBlock,
 		engine,
 	)
 }
@@ -244,29 +273,29 @@ func (c *ChainConfig) IsEWASM(num *big.Int) bool {
 
 // version 1.1.0
 func (c *ChainConfig) IsCopernicus(num *big.Int) bool {
-	return isForked(c.CopernicusBlock, num)
+	return c.GenesisVersion >= FORKVERSION_1_1_0 || isForked(c.CopernicusBlock, num)
 }
 
 // version 1.2.0
 func (c *ChainConfig) IsNewton(num *big.Int) bool {
-	return isForked(c.NewtonBlock, num)
+	return c.GenesisVersion >= FORKVERSION_1_2_0 || isForked(c.NewtonBlock, num)
 }
 
 // version 1.3.0
 func (c *ChainConfig) IsEinstein(num *big.Int) bool {
-	return isForked(c.EinsteinBlock, num)
+	return c.GenesisVersion >= FORKVERSION_1_3_0 || isForked(c.EinsteinBlock, num)
 }
 
 // version 1.4.0
 func (c *ChainConfig) IsHubble(num *big.Int) bool {
-	return isForked(c.HubbleBlock, num)
+	return c.GenesisVersion >= FORKVERSION_1_4_0 || isForked(c.HubbleBlock, num)
 }
 
 // version 1.5.0
 func (c *ChainConfig) IsPauli(num *big.Int) bool {
 	c.RWMutex.RLock()
 	defer c.RWMutex.RUnlock()
-	return isForked(c.PauliBlock, num)
+	return c.GenesisVersion >= FORKVERSION_1_5_0 || isForked(c.PauliBlock, num)
 }
 
 func (c *ChainConfig) GetPauliBlock() *big.Int {
@@ -281,23 +310,17 @@ func (c *ChainConfig) SetPauliBlock(block *big.Int) {
 	c.PauliBlock = block
 }
 
-// version 1.6.0
-func (c *ChainConfig) isDirac(num *big.Int) bool {
+// IsHawking reports whether 1.6.0 rules apply at num.
+// Pauli must already be active. HawkingBlock or a 1.6.0 genesis version enables it.
+// The Pauli check is inlined so this does not re-lock the mutex.
+func (c *ChainConfig) IsHawking(num *big.Int) bool {
 	c.RWMutex.RLock()
 	defer c.RWMutex.RUnlock()
-	return isForked(c.DiracBlock, num)
-}
-
-func (c *ChainConfig) GetDiracBlock() *big.Int {
-	c.RWMutex.RLock()
-	defer c.RWMutex.RUnlock()
-	return c.DiracBlock
-}
-
-func (c *ChainConfig) SetDiracBlock(block *big.Int) {
-	c.RWMutex.Lock()
-	defer c.RWMutex.Unlock()
-	c.DiracBlock = block
+	pauli := c.GenesisVersion >= FORKVERSION_1_5_0 || isForked(c.PauliBlock, num)
+	if !pauli {
+		return false
+	}
+	return c.GenesisVersion >= FORKVERSION_1_6_0 || isForked(c.HawkingBlock, num)
 }
 
 // GasTable returns the gas table corresponding to the current phase (homestead or homestead reprice).
@@ -363,6 +386,9 @@ func (c *ChainConfig) CheckCompatible(newcfg *ChainConfig, height uint64) *Confi
 }
 
 func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, head *big.Int) *ConfigCompatError {
+	if c.InnerAdminAddress() != newcfg.InnerAdminAddress() && (c.IsHawking(head) || newcfg.IsHawking(head)) {
+		return newCompatError("inner validator admin", c.HawkingBlock, newcfg.HawkingBlock)
+	}
 	if isForkIncompatible(c.EIP155Block, newcfg.EIP155Block, head) {
 		return newCompatError("EIP155 fork block", c.EIP155Block, newcfg.EIP155Block)
 	}
@@ -385,6 +411,9 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, head *big.Int) *Confi
 
 	if isForkIncompatible(c.PauliBlock, newcfg.PauliBlock, head) {
 		return newCompatError("pauli fork block", c.PauliBlock, newcfg.PauliBlock)
+	}
+	if isForkIncompatible(c.HawkingBlock, newcfg.HawkingBlock, head) {
+		return newCompatError("hawking fork block", c.HawkingBlock, newcfg.HawkingBlock)
 	}
 	return nil
 }
@@ -460,8 +489,8 @@ func (err *ConfigCompatError) Error() string {
 // Rules is a one time interface meaning that it shouldn't be used in between transition
 // phases.
 type Rules struct {
-	ChainID                                                                  *big.Int
-	IsEIP155, IsCopernicus, IsNewton, IsEinstein, IsHubble, IsPauli, IsDirac bool
+	ChainID                                                                    *big.Int
+	IsEIP155, IsCopernicus, IsNewton, IsEinstein, IsHubble, IsPauli, IsHawking bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -478,6 +507,6 @@ func (c *ChainConfig) Rules(num *big.Int) Rules {
 		IsEinstein:   c.IsEinstein(num),
 		IsHubble:     c.IsHubble(num),
 		IsPauli:      c.IsPauli(num),
-		IsDirac:      c.isDirac(num),
+		IsHawking:    c.IsHawking(num),
 	}
 }

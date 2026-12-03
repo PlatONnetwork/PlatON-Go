@@ -122,9 +122,9 @@ type BaseDB interface {
 }
 
 var (
-	dbpath string
-
-	blockchain Chain
+	dbpath        string
+	enableArchive bool
+	blockchain    Chain
 
 	dbInstance *snapshotDB
 
@@ -133,7 +133,10 @@ var (
 	baseDBcache   int
 	baseDBhandles int
 
-	logger = log.Root().New("package", "snapshotdb")
+	// Archive trie configuration
+	archiveTrieOversizeThreshold uint64
+	archiveDatabaseCache         int
+	logger                       = log.Root().New("package", "snapshotdb")
 
 	//ErrNotFound when db not found
 	ErrNotFound = errors.New("snapshotDB: not found")
@@ -142,8 +145,9 @@ var (
 )
 
 type snapshotDB struct {
-	path string
-
+	path          string
+	enableArchive bool
+	archiveDB     *archiveDB
 	snapshotLockC int32
 
 	current *current
@@ -173,12 +177,18 @@ type Chain interface {
 	GetHeaderByHash(hash common.Hash) *types.Header
 	GetHeaderByNumber(number uint64) *types.Header
 }
+type ArchiveDB interface {
+	SnapshotDB(blockNumber uint64) (DB, error)
+}
 
 func SetDBPathWithNode(path string) {
 	dbpath = path
 	logger.Info("set path", "path", dbpath)
 }
-
+func SetEnableArchiveWithNode(enable bool) {
+	enableArchive = enable
+	logger.Info("set enable archive", "enable", enable)
+}
 func SetDBBlockChain(c Chain) {
 	blockchain = c
 	logger.Info("set blockchain")
@@ -193,6 +203,17 @@ func SetDBOptions(cache int, handles int) {
 	baseDBhandles = handles
 }
 
+// SetArchiveTrieOversizeThreshold sets the threshold size for archive trie oversize check
+func SetArchiveTrieOversizeThreshold(threshold uint64) {
+	archiveTrieOversizeThreshold = threshold
+	logger.Info("set archive trie oversize threshold", "threshold", threshold)
+}
+
+func SetArchiveDatabaseCache(cache int) {
+	archiveDatabaseCache = cache
+	logger.Info("set archive database cache", "cache", cache)
+}
+
 // Instance return the Instance of the db
 func Instance() DB {
 	instance.Lock()
@@ -202,12 +223,18 @@ func Instance() DB {
 		if dbInstance == nil {
 			dbInstance = new(snapshotDB)
 		}
+		dbInstance.enableArchive = enableArchive
 		if err := initDB(dbpath, dbInstance); err != nil {
 			logger.Error("init db fail", "err", err)
 			panic(err)
 		}
 	}
 	return dbInstance
+}
+
+func SnapshotArchiveDB() ArchiveDB {
+	dbInstance := Instance()
+	return dbInstance.(*snapshotDB).archiveDB
 }
 
 func Close() {
@@ -239,18 +266,26 @@ func openBaseDB(snapshotDBPath string, cache int, handles int) (*leveldb.DB, err
 	return baseDB, nil
 }
 
-func open(path string, cache int, handles int, baseOnly bool) (*snapshotDB, error) {
-	logger.Info("open snapshot db Allocated cache and file handles", "cache", cache, "handles", handles, "baseDB", baseOnly)
+func open(path string, cache int, handles int, baseOnly bool, archive bool) (*snapshotDB, error) {
+	logger.Info("open snapshot db Allocated cache and file handles", "cache", cache, "handles", handles, "baseDB", baseOnly, "archive", archive)
 
 	baseDB, err := openBaseDB(path, cache, handles)
 	if err != nil {
 		return nil, err
 	}
-
+	var archivedb *archiveDB
+	if archive {
+		archivedb, err = OpenArchiveDB(path, cache, handles)
+		if err != nil {
+			return nil, err
+		}
+	}
 	unCommitBlock := new(unCommitBlocks)
 	unCommitBlock.blocks = make(map[common.Hash]*BlockData)
 	db := &snapshotDB{
 		path:          path,
+		enableArchive: archive,
+		archiveDB:     archivedb,
 		unCommit:      unCommitBlock,
 		committed:     make([]*BlockData, 0),
 		baseDB:        baseDB,
@@ -280,11 +315,23 @@ func open(path string, cache int, handles int, baseOnly bool) (*snapshotDB, erro
 	} else {
 		return nil, getCurrentError
 	}
+	if db.archiveDB != nil {
+		if err := db.archiveDB.init(db.WalkBaseDB); err != nil {
+			return nil, err
+		}
+		for _, blockData := range db.committed {
+			log.Debug("Commit already committed blockdata", "number", blockData.Number)
+			if err := db.archiveDB.CommitBlock(blockData); err != nil {
+				return nil, err
+			}
+		}
+		logger.Info("Archive snapshotdb init success")
+	}
 	return db, nil
 }
 
-func Open(path string, cache int, handles int, baseOnly bool) (DB, error) {
-	db, err := open(path, cache, handles, baseOnly)
+func Open(path string, cache int, handles int, baseOnly bool, archive bool) (DB, error) {
+	db, err := open(path, cache, handles, baseOnly, archive)
 	if err != nil {
 		return nil, err
 	}
@@ -297,6 +344,19 @@ func Open(path string, cache int, handles int, baseOnly bool) (DB, error) {
 }
 
 func OpenWithStorage(st storage.Storage, cache int, handles int, baseOnly bool) (*snapshotDB, error) {
+	db, err := openWithStorage(st, cache, handles, baseOnly)
+	if err != nil {
+		return nil, err
+	}
+	if !baseOnly {
+		if err := db.Start(); err != nil {
+			return nil, err
+		}
+	}
+	return db, nil
+}
+
+func openWithStorage(st storage.Storage, cache int, handles int, baseOnly bool) (*snapshotDB, error) {
 	logger.Info("open snapshot db Allocated cache and file handles", "cache", cache, "handles", handles, "baseDB", baseOnly)
 
 	baseDB, err := leveldb.Open(st, &opt.Options{
@@ -306,6 +366,7 @@ func OpenWithStorage(st storage.Storage, cache int, handles int, baseOnly bool) 
 		Filter:                 filter.NewBloomFilter(10),
 	})
 	if err != nil {
+		logger.Error("open snapshot db fail:", "error", err)
 		if _, corrupted := err.(*leveldbError.ErrCorrupted); corrupted {
 			baseDB, err = leveldb.Recover(st, nil)
 			if err != nil {
@@ -324,6 +385,7 @@ func OpenWithStorage(st storage.Storage, cache int, handles int, baseOnly bool) 
 		committed:     make([]*BlockData, 0),
 		baseDB:        baseDB,
 		snapshotLockC: snapshotUnLock,
+		walCh:         make(chan *BlockData, 2),
 	}
 	if baseOnly {
 		return db, nil
@@ -348,17 +410,15 @@ func OpenWithStorage(st storage.Storage, cache int, handles int, baseOnly bool) 
 	} else {
 		return nil, getCurrentError
 	}
-
-	if !baseOnly {
-		if err := db.Start(); err != nil {
-			return nil, err
-		}
-	}
 	return db, nil
 }
 
 func copyDB(from, to *snapshotDB) {
+	to.commitLock.Lock()
+	defer to.commitLock.Unlock()
 	to.path = from.path
+	to.enableArchive = from.enableArchive
+	to.archiveDB = from.archiveDB
 	to.current = from.current
 	to.baseDB = from.baseDB
 	to.unCommit = from.unCommit
@@ -373,7 +433,7 @@ func copyDB(from, to *snapshotDB) {
 func initDB(path string, sdb *snapshotDB) error {
 	if path == "" {
 		// only for test
-		dbInterface, err := OpenWithStorage(storage.NewMemStorage(), baseDBcache, baseDBhandles, false)
+		dbInterface, err := openWithStorage(storage.NewMemStorage(), baseDBcache, baseDBhandles, false)
 		if err != nil {
 			return err
 		}
@@ -383,7 +443,7 @@ func initDB(path string, sdb *snapshotDB) error {
 		}
 		return nil
 	} else {
-		dbInterface, err := open(path, baseDBcache, baseDBhandles, false)
+		dbInterface, err := open(path, baseDBcache, baseDBhandles, false, sdb.enableArchive)
 		if err != nil {
 			return err
 		}
@@ -432,6 +492,8 @@ func (s *snapshotDB) WriteBaseDB(kvs [][2][]byte) error {
 }
 
 func (s *snapshotDB) WriteBaseDBWithBlock(current *types.Header, blocks []BlockData) error {
+	s.commitLock.Lock()
+	defer s.commitLock.Unlock()
 	sort.Slice(blocks, func(i, j int) bool {
 		return blocks[i].Number.Uint64() < blocks[j].Number.Uint64()
 	})
@@ -453,13 +515,19 @@ func (s *snapshotDB) WriteBaseDBWithBlock(current *types.Header, blocks []BlockD
 	if err := s.baseDB.Write(batch, nil); err != nil {
 		return fmt.Errorf("write to baseDB fail,%v", err)
 	}
-	if err := s.SetCurrent(current.Hash(), *current.Number, *current.Number); err != nil {
+	if err := s.setCurrentLocked(current.Hash(), *current.Number, *current.Number); err != nil {
 		return fmt.Errorf("SetCurrent fail, %v", err)
 	}
 	return nil
 }
 
 func (s *snapshotDB) SetCurrent(highestHash common.Hash, base, height big.Int) error {
+	s.commitLock.Lock()
+	defer s.commitLock.Unlock()
+	return s.setCurrentLocked(highestHash, base, height)
+}
+
+func (s *snapshotDB) setCurrentLocked(highestHash common.Hash, base, height big.Int) error {
 	current := newCurrent(&height, &base, highestHash)
 	if err := current.saveCurrentToBaseDB(CurrentAll, s.baseDB, true); err != nil {
 		return err
@@ -693,6 +761,17 @@ func (s *snapshotDB) Snapshot(hash common.Hash) int {
 	return block.Snapshot()
 }
 
+// AccountingAuditMark returns the number of journalled snapshot writes in
+// this block. It does not allocate a revision or modify the snapshot.
+func (s *snapshotDB) AccountingAuditMark(hash common.Hash) int {
+	s.unCommit.RLock()
+	defer s.unCommit.RUnlock()
+	if block := s.unCommit.blocks[hash]; block != nil {
+		return len(block.journal)
+	}
+	return 0
+}
+
 // Put sets the value for the given key. It overwrites any previous value
 // for that key; a DB is not a multi-map.
 func (s *snapshotDB) Put(hash common.Hash, key, value []byte) error {
@@ -729,6 +808,10 @@ func (s *snapshotDB) getFromUnCommit(hash common.Hash, key []byte) ([]byte, erro
 func (s *snapshotDB) getFromCommit(key []byte) ([]byte, error) {
 	s.commitLock.RLock()
 	defer s.commitLock.RUnlock()
+	return s.getFromCommitLocked(key)
+}
+
+func (s *snapshotDB) getFromCommitLocked(key []byte) ([]byte, error) {
 	if len(s.committed) > 0 {
 		for i := len(s.committed) - 1; i >= 0; i-- {
 			v, err := s.committed[i].data.Get(key)
@@ -742,6 +825,56 @@ func (s *snapshotDB) getFromCommit(key []byte) ([]byte, error) {
 		}
 	}
 	return nil, ErrNotFound
+}
+
+// GetAtBlock reads from a known branch. Only a missing key in that view
+// returns ErrNotFound; an unavailable block cannot establish absence.
+func (s *snapshotDB) GetAtBlock(hash common.Hash, key []byte) ([]byte, error) {
+	s.commitLock.RLock()
+	defer s.commitLock.RUnlock()
+	if hash == common.ZeroHash || s.current == nil || s.unCommit == nil {
+		return nil, errors.New("snapshot block unavailable")
+	}
+	s.unCommit.RLock()
+	defer s.unCommit.RUnlock()
+	highest := s.current.GetHighest(false)
+	if highest.Hash == common.ZeroHash {
+		return nil, errors.New("committed snapshot hash unavailable")
+	}
+	var value []byte
+	found := false
+	for hash != highest.Hash {
+		block := s.unCommit.blocks[hash]
+		if hash == common.ZeroHash || block == nil || block.Number.Cmp(highest.Num) <= 0 {
+			return nil, errors.New("snapshot block unavailable")
+		}
+		if !found {
+			var err error
+			value, err = block.data.Get(key)
+			if err != nil && err != memdb.ErrNotFound {
+				return nil, err
+			}
+			found = err == nil
+		}
+		if parent := s.unCommit.blocks[block.ParentHash]; parent != nil && parent.Number.Cmp(block.Number) >= 0 {
+			return nil, errors.New("invalid snapshot ancestry")
+		}
+		hash = block.ParentHash
+	}
+	if found {
+		if len(value) == 0 {
+			return nil, ErrNotFound
+		}
+		return value, nil
+	}
+	value, err := s.getFromCommitLocked(key)
+	if err == ErrNotFound {
+		return s.GetBaseDB(key)
+	}
+	if err == nil && len(value) == 0 {
+		return nil, ErrNotFound
+	}
+	return value, err
 }
 
 // Get get key,val from  snapshotDB
@@ -1031,6 +1164,9 @@ func (s *snapshotDB) Close() error {
 	if s.closed {
 		return nil
 	}
+	if s.archiveDB != nil {
+		s.archiveDB.db.Close()
+	}
 	if s.corn != nil {
 		s.corn.Stop()
 	}
@@ -1042,6 +1178,8 @@ func (s *snapshotDB) Close() error {
 
 	s.jobWait.Wait()
 
+	s.commitLock.Lock()
+	defer s.commitLock.Unlock()
 	if s.baseDB != nil {
 		if err := s.baseDB.Close(); err != nil {
 			return fmt.Errorf("[snapshotdb]close base db fail:%v", err)

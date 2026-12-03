@@ -279,7 +279,7 @@ type TxPool struct {
 
 	eip2718 bool // Fork indicator whether we are using EIP-2718 type transactions.
 	eip1559 bool // Fork indicator whether we are using EIP-1559 type transactions.
-	dirac   bool // Fork indicator whether we are in the ETH's Shanghai stage.
+	hawking bool // Fork indicator whether we are in the 1.6.0 stage.
 
 	currentState  *state.StateDB // Current state in the blockchain head
 	pendingNonces *noncer        // Pending state tracking virtual nonces
@@ -351,15 +351,15 @@ func NewTxPool(config Config, chainconfig *params.ChainConfig, chain txPoolBlock
 	if currentBlock := chain.CurrentBlock(); currentBlock != nil {
 		stateDB, err := chain.GetState(currentBlock.Header())
 		if err == nil && stateDB != nil {
-			if gte150 := gov.Gte150VersionState(stateDB); gte150 {
+			if gte150 := gov.NewGov(nil).Gte150VersionState(stateDB); gte150 {
 				pool.eip2718, pool.eip1559 = true, true
 				pool.signer = types.MakeSigner(chainconfig, currentBlock.Number(), gte150)
 			}
-			if gte160 := gov.Gte160VersionState(stateDB); gte160 {
-				pool.dirac = true
-			} else {
-				pool.dirac = false
-			}
+			pool.hawking = gov.HawkingActive(chainconfig, currentBlock.Number(), stateDB)
+		} else {
+			// Untyped nil: a nil *state.StateDB in the interface would pass the
+			// nil check in HawkingActive and be dereferenced.
+			pool.hawking = gov.HawkingActive(chainconfig, currentBlock.Number(), nil)
 		}
 	}
 
@@ -747,7 +747,7 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 		return ErrOversizedData
 	}
 	// Check whether the init code size has been exceeded.
-	if pool.dirac && tx.To() == nil && len(tx.Data()) > params.MaxInitCodeSize {
+	if pool.hawking && tx.To() == nil && len(tx.Data()) > params.MaxInitCodeSize {
 		return fmt.Errorf("%w: code size %v limit %v", core.ErrMaxInitCodeSizeExceeded, len(tx.Data()), params.MaxInitCodeSize)
 	}
 	// Transactions can't be negative. This may never happen using RLP decoded
@@ -791,7 +791,7 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 	if pool.currentState.GetBalance(from).Cmp(tx.Cost()) < 0 {
 		return core.ErrInsufficientFunds
 	}
-	intrGas, err := core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.To() == nil, pool.dirac)
+	intrGas, err := core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.To() == nil, pool.hawking)
 	if err != nil {
 		return err
 	}
@@ -1506,7 +1506,7 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header) {
 }
 
 func (pool *TxPool) resetSigner(blockNumber *big.Int, statedb *state.StateDB) {
-	gte150 := gov.Gte150VersionState(statedb)
+	gte150 := gov.NewGov(nil).Gte150VersionState(statedb)
 	if gte150 {
 		pool.eip2718, pool.eip1559 = true, true
 	} else {
@@ -1515,12 +1515,7 @@ func (pool *TxPool) resetSigner(blockNumber *big.Int, statedb *state.StateDB) {
 	pool.signer = types.MakeSigner(pool.chainconfig, blockNumber, gte150)
 	pool.locals.signer = pool.signer
 	pool.cacheAccountNeedPromoted.signer = pool.signer
-	gte160 := gov.Gte160VersionState(statedb)
-	if gte160 {
-		pool.dirac = true
-	} else {
-		pool.dirac = false
-	}
+	pool.hawking = gov.HawkingActive(pool.chainconfig, blockNumber, statedb)
 }
 
 // promoteExecutables moves transactions that have become processable from the

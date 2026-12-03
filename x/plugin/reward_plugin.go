@@ -26,6 +26,7 @@ import (
 
 	"github.com/PlatONnetwork/PlatON-Go/core/statsdb"
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/common/hawkingaudit"
 	"github.com/PlatONnetwork/PlatON-Go/common/hexutil"
 	"github.com/PlatONnetwork/PlatON-Go/common/sort"
 	"github.com/PlatONnetwork/PlatON-Go/common/vm"
@@ -75,6 +76,13 @@ func RewardMgrInstance() *RewardMgrPlugin {
 		}
 	})
 	return rm
+}
+
+func NewRewardMgrPlugin(db snapshotdb.DB, skt *StakingPlugin) *RewardMgrPlugin {
+	return &RewardMgrPlugin{
+		db:            db,
+		stakingPlugin: skt,
+	}
 }
 
 // BeginBlock does something like check input params before execute transactions,
@@ -184,23 +192,23 @@ func (rmp *RewardMgrPlugin) SetCurrentNodeID(nodeId enode.IDv0) {
 //platonFoundationYear这个配置值，表示从这次增发开始，需要分配一部分给PlatONFundation
 //创世块已经发现了1次；所以第一年增发时(year=1)，实际上时第二次增发了；所以判断条件需要 - 1
 func (rmp *RewardMgrPlugin) isLessThanFoundationYear(thisYear uint32) bool {
-	return thisYear < xcom.PlatONFoundationYear()-1
+	return thisYear < params.PlatONFoundationYear()-1
 }
 
 //stats
 //func (rmp *RewardMgrPlugin) addPlatONFoundation(state xcom.StateDB, currIssuance *big.Int, allocateRate uint32) {
 func (rmp *RewardMgrPlugin) addPlatONFoundation(state xcom.StateDB, currIssuance *big.Int, allocateRate uint32) (common.Address, *big.Int) {
 	platonFoundationIncr := percentageCalculation(currIssuance, uint64(allocateRate))
-	state.AddBalance(xcom.PlatONFundAccount(), platonFoundationIncr)
-	return xcom.PlatONFundAccount(), platonFoundationIncr
+	state.AddBalance(params.PlatONFundAccount(), platonFoundationIncr)
+	return params.PlatONFundAccount(), platonFoundationIncr
 }
 
 //stats
 //func (rmp *RewardMgrPlugin) addCommunityDeveloperFoundation(state xcom.StateDB, currIssuance *big.Int, allocateRate uint32) {
 func (rmp *RewardMgrPlugin) addCommunityDeveloperFoundation(state xcom.StateDB, currIssuance *big.Int, allocateRate uint32) (common.Address, *big.Int) {
 	developerFoundationIncr := percentageCalculation(currIssuance, uint64(allocateRate))
-	state.AddBalance(xcom.CDFAccount(), developerFoundationIncr)
-	return xcom.CDFAccount(), developerFoundationIncr
+	state.AddBalance(params.CDFAccount(), developerFoundationIncr)
+	return params.CDFAccount(), developerFoundationIncr
 }
 
 //func (rmp *RewardMgrPlugin) addRewardPoolIncreaseIssuance(state xcom.StateDB, currIssuance *big.Int, allocateRate uint32) {
@@ -220,7 +228,7 @@ func (rmp *RewardMgrPlugin) increaseIssuance(thisYear, lastYear uint32, state xc
 		histIssuance := GetHistoryCumulativeIssue(state, lastYear)
 
 		//todo: ppos_config.issue_ratio，读取发行比例（缺省是genesis.json中定义，参数提案通过后，修改相应参数值）
-		increaseIssuanceRatio, err := gov.GovernIncreaseIssuanceRatio(blockNumber, blockHash)
+		increaseIssuanceRatio, err := gov.NewGov(rmp.db).GovernIncreaseIssuanceRatio(blockNumber, blockHash)
 		if nil != err {
 			log.Error("Failed to increaseIssuance, call GovernIncreaseIssuanceRatio is failed", "blockNumber", blockNumber, "blockHash", blockHash.TerminalString(),
 				"histIssuance", histIssuance, "err", err)
@@ -326,15 +334,32 @@ func (rmp *RewardMgrPlugin) ReturnDelegateReward(address common.Address, amount 
 //  保存质押节点，给委托用户的奖励的信息。
 func (rmp *RewardMgrPlugin) HandleDelegatePerReward(blockHash common.Hash, blockNumber uint64, list []*staking.Candidate, state xcom.StateDB) error {
 	currentEpoch := xutil.CalculateEpoch(blockNumber)
+	// Clearing the zero-delegate balance changes snapshot state. Gate it the
+	// same way as the Hawking precompile guards so pre-1.6.0 blocks replay.
+	hawking := rmp.hawkingDelegateSettlement(new(big.Int).SetUint64(blockNumber), state)
 	for _, verifier := range list {
 		if verifier.CurrentEpochDelegateReward.Cmp(common.Big0) == 0 {
 			continue
 		}
 		if verifier.DelegateTotal.Cmp(common.Big0) == 0 {
+			// No delegators left to share this epoch's reward, so pay the
+			// benefit address. After Hawking, clear and persist so the same
+			// amount is not paid again next epoch.
 			log.Debug("handleDelegatePerReward return delegateReward", "epoch", currentEpoch, "reward", verifier.CurrentEpochDelegateReward, "add", verifier.BenefitAddress)
 			if err := rmp.ReturnDelegateReward(verifier.BenefitAddress, verifier.CurrentEpochDelegateReward, state); err != nil {
+				auditCandidateReward(state, verifier, "epoch_benefit_payout", hawkingaudit.PayBenefit, false, false)
 				log.Error("HandleDelegatePerReward ReturnDelegateReward fail", "err", err, "blockNumber", blockNumber)
+				// Keep producing the block, as before Hawking. StakingPlugin.BeginBlock
+				// of the next epoch drops the unpaid amount.
+				continue
 			}
+			auditCandidateReward(state, verifier, "epoch_benefit_payout", hawkingaudit.PayBenefit, true, hawking)
+			if !hawking {
+				// StakingPlugin.BeginBlock of the next epoch clears it.
+				continue
+			}
+			// No delegator received it, so keep it out of DelegateRewardTotal.
+			verifier.CleanCurrentEpochDelegateReward()
 		} else {
 			//质押节点给有效委托的奖励信息。（总的，没有算每个有效委托的奖励）
 			per := reward.NewDelegateRewardPer(currentEpoch, verifier.CurrentEpochDelegateReward, verifier.DelegateTotal)
@@ -345,35 +370,69 @@ func (rmp *RewardMgrPlugin) HandleDelegatePerReward(blockHash common.Hash, block
 					"nodeId", verifier.NodeId.TerminalString(), "err", err, "CurrentEpochDelegateReward", verifier.CurrentEpochDelegateReward, "delegateTotal", verifier.DelegateTotal)
 				return err
 			}
-			currentEpochDelegateReward := new(big.Int).Set(verifier.CurrentEpochDelegateReward)
-
-			//查看是否有新的委托分红比例生效。
-			//清除节点的当前结算周期的委托分红金额；如果有新的委托分红比例生效，就切换到新的委托分红比例。
-			changed := verifier.PrepareNextEpoch()
-			canAddr, err := xutil.NodeId2Addr(verifier.NodeId)
-			if nil != err {
-				log.Error("Failed to handleDelegatePerReward on rewardMgrPlugin: nodeId parse addr failed",
-					"blockNumber", blockNumber, "blockHash", blockHash, "nodeID", verifier.NodeId.String(), "err", err)
-				return err
-			}
-
-			if changed {
-				//stats
-				common.CollectCandidateChanged(blockNumber, canAddr)
-			}
-
-			//为下个结算周期保存节点新的新信息（累计委托分红，新周期累计分红，新的分红比例）
-			//todo:lvxiaoyi，这个逻辑放到PrepareNextEpoch()中，作为一个整体逻辑
-			if err := rmp.stakingPlugin.db.SetCanMutableStore(blockHash, canAddr, verifier.CandidateMutable); err != nil {
-				log.Error("Failed to handleDelegatePerReward on rewardMgrPlugin: setCanMutableStore  failed",
-					"blockNumber", blockNumber, "blockHash", blockHash, "err", err, "mutable", verifier.CandidateMutable)
-				return err
-			}
+			auditCandidateReward(state, verifier, "epoch_delegator_allocation", hawkingaudit.AllocateToDelegators, false, true)
 			log.Debug("handleDelegatePerReward add newDelegateRewardPer", "blockNum", blockNumber, "node_id", verifier.NodeId.TerminalString(), "stakingNum", verifier.StakingBlockNum,
-				"cu_epoch_delegate_reward", currentEpochDelegateReward, "total_delegate_reward", verifier.DelegateRewardTotal, "total_delegate", verifier.DelegateTotal,
+				"cu_epoch_delegate_reward", verifier.CurrentEpochDelegateReward, "total_delegate", verifier.DelegateTotal,
 				"epoch", currentEpoch)
 		}
+		if err := rmp.persistEpochDelegateSettlement(blockHash, blockNumber, verifier); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func auditCandidateReward(state xcom.StateDB, candidate *staking.Candidate, operation string, action hawkingaudit.RewardAction, paid, clears bool) {
+	if !hawkingaudit.Enabled(state) || candidate.CurrentEpochDelegateReward.Sign() <= 0 {
+		return
+	}
+	node, err := xutil.NodeId2Addr(candidate.NodeId)
+	if err != nil {
+		return
+	}
+	update := hawkingaudit.RewardUpdate{
+		Node: node, StakingBlock: candidate.StakingBlockNum, Benefit: candidate.BenefitAddress,
+		Action: action, Operation: operation, Amount: candidate.CurrentEpochDelegateReward, Paid: paid, Clears: clears,
+	}
+	if action == hawkingaudit.PayBenefit && !paid {
+		update.Available = state.GetBalance(vm.DelegateRewardPoolAddr).String()
+	}
+	hawkingaudit.RecordReward(state, update)
+}
+
+// hawkingDelegateSettlement reports whether the zero-delegate settlement fix is active.
+// Matches the precompile guard: chain-config Hawking or governance active version >= 1.6.0.
+func (rmp *RewardMgrPlugin) hawkingDelegateSettlement(number *big.Int, state xcom.StateDB) bool {
+	if rmp.stakingPlugin != nil && rmp.stakingPlugin.chainConfig != nil && rmp.stakingPlugin.chainConfig.IsHawking(number) {
+		return true
+	}
+	if rmp.db == nil || state == nil {
+		return false
+	}
+	return gov.NewGov(rmp.db).Gte160VersionState(state)
+}
+
+// persistEpochDelegateSettlement zeroes CurrentEpochDelegateReward (rolling it
+// into DelegateRewardTotal) and writes the mutable candidate back to snapshotDB.
+func (rmp *RewardMgrPlugin) persistEpochDelegateSettlement(blockHash common.Hash, blockNumber uint64, verifier *staking.Candidate) error {
+	changed := verifier.PrepareNextEpoch()
+	canAddr, err := xutil.NodeId2Addr(verifier.NodeId)
+	if nil != err {
+		log.Error("Failed to handleDelegatePerReward on rewardMgrPlugin: nodeId parse addr failed",
+			"blockNumber", blockNumber, "blockHash", blockHash, "nodeID", verifier.NodeId.String(), "err", err)
+		return err
+	}
+	if changed {
+		//stats
+		common.CollectCandidateChanged(blockNumber, canAddr)
+	}
+	if err := rmp.stakingPlugin.db.SetCanMutableStore(blockHash, canAddr, verifier.CandidateMutable); err != nil {
+		log.Error("Failed to handleDelegatePerReward on rewardMgrPlugin: setCanMutableStore  failed",
+			"blockNumber", blockNumber, "blockHash", blockHash, "err", err, "mutable", verifier.CandidateMutable)
+		return err
+	}
+	log.Debug("handleDelegatePerReward settled epoch delegate reward", "blockNum", blockNumber,
+		"node_id", verifier.NodeId.TerminalString(), "total_delegate_reward", verifier.DelegateRewardTotal)
 	return nil
 }
 
@@ -450,7 +509,7 @@ func (rmp *RewardMgrPlugin) GetDelegateReward(blockHash common.Hash, blockNum ui
 			return nil, reward.ErrDelegationNotFound
 		}
 	} else {
-		if len(dls) > int(xcom.TheNumberOfDelegationsReward()) {
+		if len(dls) > int(params.TheNumberOfDelegationsReward()) {
 			sort.Sort(staking.DelByDelegateEpoch(dls))
 		}
 	}
@@ -792,7 +851,7 @@ func (rmp *RewardMgrPlugin) runIncreaseIssuance(blockHash common.Hash, head *typ
 			return err
 		}
 		// todo: chain_current_variables.issue_time，更新增发时间
-		if err := xcom.StorageIncIssuanceTime(blockHash, rmp.db, incIssuanceTime+int64(xcom.AdditionalCycleTime()*uint64(minutes))); nil != err {
+		if err := xcom.StorageIncIssuanceTime(blockHash, rmp.db, incIssuanceTime+int64(params.AdditionalCycleTime()*uint64(minutes))); nil != err {
 			log.Error("storage incIssuanceTime fail", "currentBlockNumber", head.Number, "currentBlockHash", blockHash.TerminalString(), "err", err)
 			return err
 		}
@@ -852,7 +911,7 @@ func (rmp *RewardMgrPlugin) CalcEpochReward(blockHash common.Hash, head *types.H
 		//计算链下一年的预期增发时间点（当前区块时间 + 增发周期长度）
 		//todo:2rd: mysql 保存gengeis.json的配置，增发周期（注意时间单位：分钟)，设置新表：ppos_env
 		//todo: ppos_env.issue_cycle，发行周期（分钟）//此时滑动窗口起始时间 yearStartTime=区块1的时间
-		incIssuanceTime = yearStartTime + int64(xcom.AdditionalCycleTime()*uint64(minutes))
+		incIssuanceTime = yearStartTime + int64(params.AdditionalCycleTime()*uint64(minutes))
 		if err := xcom.StorageIncIssuanceTime(blockHash, rmp.db, incIssuanceTime); nil != err {
 			log.Error("storage incIssuanceTime fail", "currentBlockNumber", head.Number, "currentBlockHash", blockHash.TerminalString(), "err", err)
 			return nil, nil, err
@@ -923,7 +982,7 @@ func (rmp *RewardMgrPlugin) CalcEpochReward(blockHash common.Hash, head *types.H
 
 	// First calculation, calculated according to the default block interval.
 	// In each subsequent settlement cycle, an average block generation interval needs to be calculated.
-	avgPackTime := xcom.Interval() * uint64(millisecond)
+	avgPackTime := params.Interval() * uint64(millisecond)
 	if head.Number.Uint64() > yearStartBlockNumber {
 		diffNumber := head.Number.Uint64() - yearStartBlockNumber
 		diffTime := int64(head.Time) - yearStartTime
@@ -981,7 +1040,7 @@ func (rmp *RewardMgrPlugin) CalcEpochReward(blockHash common.Hash, head *types.H
 	}
 	// Get the total block reward and staking reward for each settlement cycle
 	// 下一个epoch的总出块激励金，以及质押激励金。
-	epochTotalNewBlockReward := percentageCalculation(epochTotalReward, xcom.NewBlockRewardRate())
+	epochTotalNewBlockReward := percentageCalculation(epochTotalReward, params.NewBlockRewardRate())
 	//下一个epoch的总质押奖励，总质押激励 = 总激励 - 出块激励。
 	epochTotalStakingReward := new(big.Int).Sub(epochTotalReward, epochTotalNewBlockReward)
 	if err := StorageRemainingReward(blockHash, rmp.db, remainReward); nil != err {
@@ -999,7 +1058,7 @@ func (rmp *RewardMgrPlugin) CalcEpochReward(blockHash common.Hash, head *types.H
 		return nil, nil, err
 	}
 	log.Debug("Call CalcEpochReward, Cycle reward", "currBlockNumber", head.Number, "currBlockHash", blockHash, "currBlockTime", head.Time,
-		"epochTotalReward", epochTotalReward, "newBlockRewardRate", xcom.NewBlockRewardRate(), "epochTotalNewBlockReward", epochTotalNewBlockReward,
+		"epochTotalReward", epochTotalReward, "newBlockRewardRate", params.NewBlockRewardRate(), "epochTotalNewBlockReward", epochTotalNewBlockReward,
 		"epochTotalStakingReward", epochTotalStakingReward, "epochBlocks", epochBlocks, "newBlockReward", newBlockReward)
 	return newBlockReward, epochTotalStakingReward, nil
 }

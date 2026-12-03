@@ -28,6 +28,7 @@ import (
 	"sync"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/common/hawkingaudit"
 	"github.com/PlatONnetwork/PlatON-Go/common/hexutil"
 	"github.com/PlatONnetwork/PlatON-Go/common/math"
 	"github.com/PlatONnetwork/PlatON-Go/common/sort"
@@ -59,11 +60,16 @@ type StakingPlugin struct {
 	chainWriterDB           ethdb.KeyValueWriter
 	enableValidatorsHistory bool
 	chainConfig             *params.ChainConfig
+	rewardMgr               *RewardMgrPlugin
+	rt                      *RestrictingPlugin
+	gov                     *gov.Gov
 }
 
 var (
 	stakePlnOnce sync.Once
 	stk          *StakingPlugin
+
+	errCandidateSharesNotEnough = errors.New("the candidate shares is no enough")
 )
 
 const (
@@ -88,8 +94,11 @@ func StakingInstance() *StakingPlugin {
 	stakePlnOnce.Do(func() {
 		log.Info("Init Staking plugin ...")
 		stk = &StakingPlugin{
-			db: staking.NewStakingDB(),
+			db:  staking.NewStakingDB(),
+			gov: gov.NewGov(snapshotdb.Instance()),
 		}
+		stk.rewardMgr = NewRewardMgrPlugin(stk.db.GetDB(), stk)
+		stk.rt = NewRestrictingPlugin(stk.db.GetDB())
 	})
 	return stk
 }
@@ -98,10 +107,30 @@ func NewStakingPlugin(db snapshotdb.DB) *StakingPlugin {
 	stakePlnOnce.Do(func() {
 		log.Info("Init Staking plugin ...")
 		stk = &StakingPlugin{
-			db: staking.NewStakingDBWithDB(db),
+			db:  staking.NewStakingDBWithDB(db),
+			rt:  NewRestrictingPlugin(db),
+			gov: gov.NewGov(db),
 		}
+		rewardMgr := NewRewardMgrPlugin(db, stk)
+		stk.rewardMgr = rewardMgr
 	})
 	return stk
+}
+
+func NewStakingPluginOnce(db snapshotdb.DB) *StakingPlugin {
+	sp := &StakingPlugin{
+		db:                      staking.NewStakingDBWithDB(db),
+		eventMux:                StakingInstance().eventMux,
+		chainReaderDB:           StakingInstance().chainReaderDB,
+		chainWriterDB:           StakingInstance().chainWriterDB,
+		chainConfig:             StakingInstance().chainConfig,
+		enableValidatorsHistory: StakingInstance().enableValidatorsHistory,
+		rt:                      NewRestrictingPlugin(db),
+		gov:                     gov.NewGov(db),
+	}
+	rewardMgr := NewRewardMgrPlugin(db, sp)
+	sp.rewardMgr = rewardMgr
+	return sp
 }
 
 func (sk *StakingPlugin) SetEventMux(eventMux *event.TypeMux) {
@@ -159,6 +188,11 @@ func (sk *StakingPlugin) BeginBlock(blockHash common.Hash, header *types.Header,
 			//todo:lvxioyi: 这个值，应该用完就清理，所以这里清理是不合适的。
 			//（其实这个逻辑重复了，在reward_plugin.go#EndBlock#HandleDelegatePerReward#PrepareNextEpoch中已经处理）
 			if canOld.CurrentEpochDelegateReward.Cmp(common.Big0) > 0 {
+				hawkingaudit.RecordReward(state, hawkingaudit.RewardUpdate{
+					Node: v.NodeAddress, StakingBlock: v.StakingBlockNum,
+					Action: hawkingaudit.DiscardReward, Operation: "epoch_reward_reset",
+					Amount: canOld.CurrentEpochDelegateReward, Clears: true,
+				})
 				canOld.CleanCurrentEpochDelegateReward()
 				changed = true
 			}
@@ -464,7 +498,7 @@ func (sk *StakingPlugin) CreateCandidate(state xcom.StateDB, blockHash common.Ha
 		can.ReleasedHes = amount
 	} else if typ == RestrictVon { //  from account RestrictingPlan von
 		//来自staking创建的锁仓计划的金额
-		err := rt.AdvanceLockedFunds(can.StakingAddress, amount, state)
+		err := sk.rt.AdvanceLockedFunds(can.StakingAddress, amount, state)
 		if nil != err {
 			log.Error("Failed to CreateCandidate on stakingPlugin: call Restricting AdvanceLockedFunds() is failed",
 				"blockNumber", blockNumber.Uint64(), "blockHash", blockHash.Hex(), "nodeId", can.NodeId.String(),
@@ -473,7 +507,7 @@ func (sk *StakingPlugin) CreateCandidate(state xcom.StateDB, blockHash common.Ha
 		}
 		can.RestrictingPlanHes = amount
 	} else if typ == RestrictAndFreeVon { //  use Restricting and free von
-		restrictingPlanHes, releasedHes, err := rt.MixAdvanceLockedFunds(can.StakingAddress, amount, state)
+		restrictingPlanHes, releasedHes, err := sk.rt.MixAdvanceLockedFunds(can.StakingAddress, amount, state)
 		if nil != err {
 			log.Error("Failed to CreateCandidate on stakingPlugin: call Restricting MixAdvanceLockedFunds() is failed",
 				"blockNumber", blockNumber.Uint64(), "blockHash", blockHash.Hex(), "nodeId", can.NodeId.String(),
@@ -535,7 +569,7 @@ func (sk *StakingPlugin) RollBackStaking(state xcom.StateDB, blockHash common.Ha
 		state.AddBalance(can.StakingAddress, can.ReleasedHes)
 		state.SubBalance(vm.StakingContractAddr, can.ReleasedHes)
 	} else if typ == RestrictVon {
-		err := rt.ReturnLockFunds(can.StakingAddress, can.RestrictingPlanHes, state)
+		err := sk.rt.ReturnLockFunds(can.StakingAddress, can.RestrictingPlanHes, state)
 		if nil != err {
 			log.Error("Failed to RollBackStaking on stakingPlugin: call Restricting ReturnLockFunds() is failed",
 				"blockNumber", blockNumber.Uint64(), "blockHash", blockHash.Hex(), "nodeId", can.NodeId.String(),
@@ -610,7 +644,7 @@ func (sk *StakingPlugin) IncreaseStaking(state xcom.StateDB, blockHash common.Ha
 		state.AddBalance(vm.StakingContractAddr, amount)
 		can.ReleasedHes = new(big.Int).Add(can.ReleasedHes, amount)
 	} else if typ == RestrictVon {
-		err := rt.AdvanceLockedFunds(can.StakingAddress, amount, state)
+		err := sk.rt.AdvanceLockedFunds(can.StakingAddress, amount, state)
 		if nil != err {
 			log.Error("Failed to IncreaseStaking on stakingPlugin: call Restricting AdvanceLockedFunds() is failed",
 				"blockNumber", blockNumber.Uint64(), "blockHash", blockHash.Hex(),
@@ -688,6 +722,7 @@ func (sk *StakingPlugin) WithdrewStaking(state xcom.StateDB, blockHash common.Ha
 				"blockNumber", blockNumber.Uint64(), "blockHash", blockHash.Hex(), "nodeId", can.NodeId.String(), "err", err)
 			return err
 		}
+		auditCandidateReward(state, can, "unstake_candidate_removed", hawkingaudit.DiscardReward, false, true)
 	}
 
 	// sub the account staking Reference Count
@@ -710,7 +745,7 @@ func (sk *StakingPlugin) withdrewStakeAmount(state xcom.StateDB, blockHash commo
 	}
 
 	if can.RestrictingPlanHes.Cmp(common.Big0) > 0 {
-		err := rt.ReturnLockFunds(can.StakingAddress, can.RestrictingPlanHes, state)
+		err := sk.rt.ReturnLockFunds(can.StakingAddress, can.RestrictingPlanHes, state)
 		if nil != err {
 			log.Error("Failed to WithdrewStaking on stakingPlugin: call Restricting ReturnLockFunds() is failed",
 				"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", can.NodeId.String(),
@@ -905,7 +940,7 @@ func (sk *StakingPlugin) handleUnStake(state xcom.StateDB, blockNumber uint64, b
 
 	refundRestrictFn := func(title string, balance *big.Int) (*big.Int, error) {
 		if balance.Cmp(common.Big0) > 0 {
-			err := rt.ReturnLockFunds(can.StakingAddress, balance, state)
+			err := sk.rt.ReturnLockFunds(can.StakingAddress, balance, state)
 			if nil != err {
 				log.Error("Failed to HandleUnCandidateItem on stakingPlugin: call Restricting ReturnLockFunds() is failed",
 					title, balance, "blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", can.NodeId.String(),
@@ -938,6 +973,7 @@ func (sk *StakingPlugin) handleUnStake(state xcom.StateDB, blockNumber uint64, b
 			"nodeId", can.NodeId.String(), "err", err)
 		return err
 	}
+	auditCandidateReward(state, can, "unstake_candidate_removed", hawkingaudit.DiscardReward, false, true)
 
 	return nil
 }
@@ -1012,7 +1048,7 @@ func (sk *StakingPlugin) Delegate(state xcom.StateDB, blockHash common.Hash, blo
 		state.AddBalance(vm.StakingContractAddr, amount)
 		del.ReleasedHes = new(big.Int).Add(del.ReleasedHes, amount)
 	} else if typ == RestrictVon { //  from account RestrictingPlan von
-		err := rt.AdvanceLockedFunds(delAddr, amount, state)
+		err := sk.rt.AdvanceLockedFunds(delAddr, amount, state)
 		if nil != err {
 			log.Error("Failed to Delegate on stakingPlugin: call Restricting AdvanceLockedFunds() is failed",
 				"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "epoch", epoch,
@@ -1140,21 +1176,21 @@ func (sk *StakingPlugin) WithdrewDelegation(state xcom.StateDB, blockHash common
 	}
 
 	epoch := xutil.CalculateEpoch(blockNumber.Uint64())
-	refundAmount := calcRealRefund(blockNumber.Uint64(), blockHash, total, amount)
+	refundAmount := sk.calcRealRefund(blockNumber.Uint64(), blockHash, total, amount)
 	realSub := refundAmount
 
 	//stats
-	threshold, err := gov.GovernOperatingThreshold(blockNumber.Uint64(), blockHash)
+	threshold, err := sk.gov.GovernOperatingThreshold(blockNumber.Uint64(), blockHash)
 	if nil != err {
 		log.Error("Failed to get governParams", "err", err)
 		return nil, nil, nil, nil, nil, common.InternalError
 	}
-	unDelegateFreezeDuration, _ := gov.GovernUnDelegateFreezeDuration(blockNumber.Uint64(), blockHash)
+	unDelegateFreezeDuration, _ := sk.gov.GovernUnDelegateFreezeDuration(blockNumber.Uint64(), blockHash)
 	common.CollectStakingSetting(blockNumber.Uint64(), threshold, unDelegateFreezeDuration)
 
 	rewardsReceive := calcDelegateIncome(epoch, del, delegateRewardPerList)
 
-	if err := UpdateDelegateRewardPer(blockHash, nodeId, stakingBlockNum, rewardsReceive, RewardMgrInstance().db); err != nil {
+	if err := UpdateDelegateRewardPer(blockHash, nodeId, stakingBlockNum, rewardsReceive, sk.db.GetDB()); err != nil {
 		return nil, nil, nil, nil, nil, err
 	}
 
@@ -1180,7 +1216,7 @@ func (sk *StakingPlugin) WithdrewDelegation(state xcom.StateDB, blockHash common
 
 		// handle delegate on Hesitate period
 		if refundAmount.Cmp(common.Big0) > 0 {
-			rm, rbalance, lbalance, err := rufundDelegateFn(refundAmount, del.ReleasedHes, del.RestrictingPlanHes, delAddr, state)
+			rm, rbalance, lbalance, err := sk.rufundDelegateFn(refundAmount, del.ReleasedHes, del.RestrictingPlanHes, delAddr, state)
 			if nil != err {
 				log.Error("Failed  to WithdrewDelegation, refund the hesitate balance is failed", "blockNumber", blockNumber,
 					"blockHash", blockHash.Hex(), "delAddr", delAddr.String(), "nodeId", nodeId.String(), "StakingNum", stakingBlockNum,
@@ -1208,14 +1244,14 @@ func (sk *StakingPlugin) WithdrewDelegation(state xcom.StateDB, blockHash common
 				}
 			}
 			// 计算委托需要锁定的最后一个周期
-			lockEndEpoch, err := calDelegationLockEndEpoch(blockNumber.Uint64(), blockHash, uint32(epoch))
+			lockEndEpoch, err := sk.calDelegationLockEndEpoch(blockNumber.Uint64(), blockHash, uint32(epoch))
 			if err != nil {
 				return nil, nil, nil, nil, nil, err
 			}
 
 			// 犹豫期,来自锁定部分
 			if refundAmount.Cmp(common.Big0) > 0 {
-				rm, lockRelease, lockRestrictingPlan := rufundDelegateLockFn(refundAmount, del.LockReleasedHes, del.LockRestrictingPlanHes, lockEndEpoch, delegationLock)
+				rm, lockRelease, lockRestrictingPlan := sk.rufundDelegateLockFn(refundAmount, del.LockReleasedHes, del.LockRestrictingPlanHes, lockEndEpoch, delegationLock)
 
 				if can.IsNotEmpty() {
 					can.DelegateTotalHes = new(big.Int).Sub(can.DelegateTotalHes, new(big.Int).Sub(refundAmount, rm))
@@ -1229,7 +1265,7 @@ func (sk *StakingPlugin) WithdrewDelegation(state xcom.StateDB, blockHash common
 
 			// 生效期
 			if refundAmount.Cmp(common.Big0) > 0 {
-				rm, lockRelease, lockRestrictingPlan := rufundDelegateLockFn(refundAmount, del.Released, del.RestrictingPlan, lockEndEpoch, delegationLock)
+				rm, lockRelease, lockRestrictingPlan := sk.rufundDelegateLockFn(refundAmount, del.Released, del.RestrictingPlan, lockEndEpoch, delegationLock)
 
 				if can.IsNotEmpty() {
 					can.DelegateTotal = new(big.Int).Sub(can.DelegateTotal, new(big.Int).Sub(refundAmount, rm))
@@ -1251,7 +1287,7 @@ func (sk *StakingPlugin) WithdrewDelegation(state xcom.StateDB, blockHash common
 		} else {
 			// handle delegate on Effective period
 			if refundAmount.Cmp(common.Big0) > 0 {
-				rm, rbalance, lbalance, err := rufundDelegateFn(refundAmount, del.Released, del.RestrictingPlan, delAddr, state)
+				rm, rbalance, lbalance, err := sk.rufundDelegateFn(refundAmount, del.Released, del.RestrictingPlan, delAddr, state)
 				if nil != err {
 					log.Error("Failed  to WithdrewDelegation, refund the no hesitate balance is failed", "blockNumber", blockNumber,
 						"blockHash", blockHash.Hex(), "delAddr", delAddr.String(), "nodeId", nodeId.String(), "StakingNum", stakingBlockNum,
@@ -1284,7 +1320,7 @@ func (sk *StakingPlugin) WithdrewDelegation(state xcom.StateDB, blockHash common
 			//if issueIncome.Sign() > 0 {
 			common.CollectWithdrawDelegation(blockNumber.Uint64(), txHash, delAddr, common.NodeID(nodeId), issueIncome)
 			//}
-			if err := RewardMgrInstance().ReturnDelegateReward(delAddr, del.CumulativeIncome, state); err != nil {
+			if err := sk.rewardMgr.ReturnDelegateReward(delAddr, del.CumulativeIncome, state); err != nil {
 				log.Error("Failed to WithdrewDelegation on stakingPlugin: return delegate reward is failed",
 					"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "delAddr", delAddr,
 					"nodeId", nodeId.String(), "stakingBlockNum", stakingBlockNum, "err", err)
@@ -1321,10 +1357,15 @@ func (sk *StakingPlugin) WithdrewDelegation(state xcom.StateDB, blockHash common
 			if can.Shares.Cmp(realSub) > 0 {
 				can.SubShares(realSub)
 			} else {
+				auditStakingShares(state, can, canAddr, delAddr, "withdraw_delegation", realSub)
 				log.Error("Failed to WithdrewDelegation on stakingPlugin: the candidate shares is no enough", "blockNumber",
 					blockNumber, "blockHash", blockHash.Hex(), "delAddr", delAddr, "nodeId", nodeId.String(), "stakingBlockNum",
 					stakingBlockNum, "can shares", can.Shares, "real withdrew delegate amount", realSub)
-				panic("the candidate shares is no enough")
+				if !gov.HawkingActive(sk.chainConfig, blockNumber, state) {
+					// A legacy WASM caller recovers this panic at the outer frame.
+					panic("the candidate shares is no enough")
+				}
+				return nil, nil, nil, nil, nil, errCandidateSharesNotEnough
 			}
 
 			if err := sk.db.SetCanPowerStore(blockHash, canAddr, can); nil != err {
@@ -1374,7 +1415,7 @@ func (sk *StakingPlugin) RedeemDelegation(state xcom.StateDB, blockHash common.H
 	}
 
 	if delegationLock.RestrictingPlan.Cmp(common.Big0) > 0 {
-		if err := rt.ReturnLockFunds(delAddr, delegationLock.RestrictingPlan, state); err != nil {
+		if err := sk.rt.ReturnLockFunds(delAddr, delegationLock.RestrictingPlan, state); err != nil {
 			return nil, nil, err
 		}
 		restrictingPlan.Set(delegationLock.RestrictingPlan)
@@ -1393,7 +1434,7 @@ func (sk *StakingPlugin) RedeemDelegation(state xcom.StateDB, blockHash common.H
 	return released, restrictingPlan, nil
 }
 
-func rufundDelegateFn(refundBalance, aboutRelease, aboutRestrictingPlan *big.Int, delAddr common.Address, state xcom.StateDB) (*big.Int, *big.Int, *big.Int, error) {
+func (sk *StakingPlugin) rufundDelegateFn(refundBalance, aboutRelease, aboutRestrictingPlan *big.Int, delAddr common.Address, state xcom.StateDB) (*big.Int, *big.Int, *big.Int, error) {
 	refundTmp := refundBalance
 	releaseTmp := aboutRelease
 	restrictingPlanTmp := aboutRestrictingPlan
@@ -1417,7 +1458,7 @@ func rufundDelegateFn(refundBalance, aboutRelease, aboutRestrictingPlan *big.Int
 	if refundTmp.Cmp(common.Big0) > 0 {
 		// When remain is greater than or equal to del.RestrictingPlanHes/del.RestrictingPlan
 		if refundTmp.Cmp(restrictingPlanTmp) >= 0 && restrictingPlanTmp.Cmp(common.Big0) > 0 {
-			err := rt.ReturnLockFunds(delAddr, restrictingPlanTmp, state)
+			err := sk.rt.ReturnLockFunds(delAddr, restrictingPlanTmp, state)
 			if nil != err {
 				return refundTmp, releaseTmp, restrictingPlanTmp, err
 			}
@@ -1425,7 +1466,7 @@ func rufundDelegateFn(refundBalance, aboutRelease, aboutRestrictingPlan *big.Int
 			restrictingPlanTmp = new(big.Int).SetInt64(0)
 		} else if refundTmp.Cmp(restrictingPlanTmp) < 0 {
 			// When remain is less than or equal to del.RestrictingPlanHes/del.RestrictingPlan
-			err := rt.ReturnLockFunds(delAddr, refundTmp, state)
+			err := sk.rt.ReturnLockFunds(delAddr, refundTmp, state)
 			if nil != err {
 				return refundTmp, releaseTmp, restrictingPlanTmp, err
 			}
@@ -1436,7 +1477,7 @@ func rufundDelegateFn(refundBalance, aboutRelease, aboutRestrictingPlan *big.Int
 	return refundTmp, releaseTmp, restrictingPlanTmp, nil
 }
 
-func rufundDelegateLockFn(refundBalance, aboutRelease, aboutRestrictingPlan *big.Int, lockEpoch uint32, lockInfos *staking.DelegationLock) (*big.Int, *big.Int, *big.Int) {
+func (sk *StakingPlugin) rufundDelegateLockFn(refundBalance, aboutRelease, aboutRestrictingPlan *big.Int, lockEpoch uint32, lockInfos *staking.DelegationLock) (*big.Int, *big.Int, *big.Int) {
 	total := new(big.Int).Add(aboutRelease, aboutRestrictingPlan)
 	refundTmp := new(big.Int).Set(refundBalance)
 
@@ -1466,8 +1507,8 @@ func rufundDelegateLockFn(refundBalance, aboutRelease, aboutRestrictingPlan *big
 	return refundTmp, lockRelease, lockRestrictingPlan
 }
 
-func calDelegationLockEndEpoch(blockNumber uint64, blockHash common.Hash, currentEpoch uint32) (uint32, error) {
-	unDelegateFreezeDuration, err := gov.GovernUnDelegateFreezeDuration(blockNumber, blockHash)
+func (sk *StakingPlugin) calDelegationLockEndEpoch(blockNumber uint64, blockHash common.Hash, currentEpoch uint32) (uint32, error) {
+	unDelegateFreezeDuration, err := sk.gov.GovernUnDelegateFreezeDuration(blockNumber, blockHash)
 	if err != nil {
 		return 0, err
 	}
@@ -1496,16 +1537,16 @@ func (sk *StakingPlugin) ElectNextVerifierList(blockHash common.Hash, blockNumbe
 		End:   oldIndex.End + xutil.CalcBlocksEachEpoch(),
 	}
 
-	currOriginVersion := gov.GetVersionForStaking(blockHash, state)
+	currOriginVersion := sk.gov.GetVersionForStaking(blockHash, state)
 	currVersion := xutil.CalcVersion(currOriginVersion)
 
-	currentVersion := gov.GetCurrentActiveVersion(state)
+	currentVersion := sk.gov.GetCurrentActiveVersion(state)
 	if currentVersion == 0 {
 		log.Error("Failed to ElectNextVerifierList, GetCurrentActiveVersion is failed", "blockNumber", blockNumber, "blockHash", blockHash.TerminalString())
 		return errors.New("Failed to get CurrentActiveVersion")
 	}
 
-	maxvalidators, err := gov.GovernMaxValidators(blockNumber, blockHash)
+	maxvalidators, err := sk.gov.GovernMaxValidators(blockNumber, blockHash)
 	if nil != err {
 		log.Error("Failed to ElectNextVerifierList: query govern params `maxvalidators` is failed", "blockNumber",
 			blockNumber, "blockHash", blockHash.Hex(), "err", err)
@@ -2058,9 +2099,9 @@ func (sk *StakingPlugin) Election(blockHash common.Hash, header *types.Header, s
 		return staking.ErrValidatorNoExist
 	}
 
-	if blockNumber != (curr.End - xcom.ElectionDistance()) {
+	if blockNumber != (curr.End - params.ElectionDistance()) {
 		log.Error("Failed to Election: Current blockNumber invalid", "blockNumber", blockNumber, "blockHash", blockHash.Hex(),
-			"Target blockNumber", curr.End-xcom.ElectionDistance())
+			"Target blockNumber", curr.End-params.ElectionDistance())
 		return staking.ErrBlockNumberDisordered
 	}
 
@@ -2101,7 +2142,7 @@ func (sk *StakingPlugin) Election(blockHash common.Hash, header *types.Header, s
 	lowRatioValidMap := make(map[common.NodeAddress]*staking.Candidate) // The map collect candidate info that need to clean lowRatio status
 
 	// Query Valid programVersion
-	originVersion := gov.GetVersionForStaking(blockHash, state)
+	originVersion := sk.gov.GetVersionForStaking(blockHash, state)
 	currVersion := xutil.CalcVersion(originVersion)
 
 	// Collecting removed as a result of being slashed
@@ -2278,19 +2319,19 @@ func (sk *StakingPlugin) Election(blockHash common.Hash, header *types.Header, s
 		copyCurrQueue := make(staking.ValidatorQueue, len(currQueue)-invalidLen)
 		// Remove the invalid validators
 		copy(copyCurrQueue, currQueue[invalidLen:])
-		return shuffleQueue(copyCurrQueue, vrfQueue, blockNumber, parentHash)
+		return sk.shuffleQueue(copyCurrQueue, vrfQueue, blockNumber, parentHash)
 	}
 
 	var vrfQueue staking.ValidatorQueue
 	var vrfLen int
-	if len(diffQueue) > int(xcom.MaxConsensusVals()) {
-		vrfLen = int(xcom.MaxConsensusVals())
+	if len(diffQueue) > int(params.MaxConsensusVals()) {
+		vrfLen = int(params.MaxConsensusVals())
 	} else {
 		vrfLen = len(diffQueue)
 	}
 
 	if vrfLen != 0 {
-		if queue, err := vrfElection(diffQueue, vrfLen, header.Nonce.Bytes(), header.ParentHash, blockNumber, isCopernicus); nil != err {
+		if queue, err := sk.vrfElection(diffQueue, vrfLen, header.Nonce.Bytes(), header.ParentHash, blockNumber, isCopernicus); nil != err {
 			log.Error("Failed to VrfElection on Election",
 				"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "err", err)
 			return err
@@ -2303,8 +2344,8 @@ func (sk *StakingPlugin) Election(blockHash common.Hash, header *types.Header, s
 		"has slash count", hasSlashLen, "withdrew and need remove count",
 		needRMwithdrewLen, "low version need remove count", needRMLowVersionLen,
 		"total remove count", invalidLen, "remove map size", len(removeCans),
-		"current validators Size", len(curr.Arr), "MaxConsensusVals", xcom.MaxConsensusVals(),
-		"ShiftValidatorNum", xcom.ShiftValidatorNum(), "diffQueueLen", len(diffQueue),
+		"current validators Size", len(curr.Arr), "MaxConsensusVals", params.MaxConsensusVals(),
+		"ShiftValidatorNum", params.ShiftValidatorNum(), "diffQueueLen", len(diffQueue),
 		"vrfQueueLen", len(vrfQueue))
 
 	nextQueue, err := shuffle(invalidLen, currqueen, vrfQueue, blockNumber, header.ParentHash)
@@ -2370,17 +2411,17 @@ func (sk *StakingPlugin) Election(blockHash common.Hash, header *types.Header, s
 	return nil
 }
 
-func shuffleQueue(remainCurrQueue, vrfQueue staking.ValidatorQueue, blockNumber uint64, parentHash common.Hash) (staking.ValidatorQueue, error) {
+func (sk *StakingPlugin) shuffleQueue(remainCurrQueue, vrfQueue staking.ValidatorQueue, blockNumber uint64, parentHash common.Hash) (staking.ValidatorQueue, error) {
 	remainLen := len(remainCurrQueue)
 	totalQueue := append(remainCurrQueue, vrfQueue...)
 
-	for remainLen > int(xcom.MaxConsensusVals()-xcom.ShiftValidatorNum()) && len(totalQueue) > int(xcom.MaxConsensusVals()) {
+	for remainLen > int(params.MaxConsensusVals()-params.ShiftValidatorNum()) && len(totalQueue) > int(params.MaxConsensusVals()) {
 		totalQueue = totalQueue[1:]
 		remainLen--
 	}
 
-	if len(totalQueue) > int(xcom.MaxConsensusVals()) {
-		totalQueue = totalQueue[:xcom.MaxConsensusVals()]
+	if len(totalQueue) > int(params.MaxConsensusVals()) {
+		totalQueue = totalQueue[:params.MaxConsensusVals()]
 	}
 
 	next := make(staking.ValidatorQueue, len(totalQueue))
@@ -2391,7 +2432,7 @@ func shuffleQueue(remainCurrQueue, vrfQueue staking.ValidatorQueue, blockNumber 
 	// but random ordering is performed in each group
 	// The first group: the first f nodes
 	// The second group: the last 2f + 1 nodes
-	next, err := randomOrderValidatorQueue(blockNumber, parentHash, next)
+	next, err := sk.randomOrderValidatorQueue(blockNumber, parentHash, next)
 	if nil != err {
 		return nil, err
 	}
@@ -2417,8 +2458,8 @@ func (r randomOrderValidatorList) Swap(i, j int) {
 }
 
 // Randomly sort nodes
-func randomOrderValidatorQueue(blockNumber uint64, parentHash common.Hash, queue staking.ValidatorQueue) (staking.ValidatorQueue, error) {
-	preNonces, err := handler.GetVrfHandlerInstance().Load(parentHash)
+func (sk *StakingPlugin) randomOrderValidatorQueue(blockNumber uint64, parentHash common.Hash, queue staking.ValidatorQueue) (staking.ValidatorQueue, error) {
+	preNonces, err := handler.NewVrfHandlerOnce(sk.db.GetDB()).Load(parentHash)
 	if nil != err {
 		return nil, err
 	}
@@ -2431,7 +2472,7 @@ func randomOrderValidatorQueue(blockNumber uint64, parentHash common.Hash, queue
 		preNonces = preNonces[len(preNonces)-len(queue):]
 	}
 
-	if len(queue) <= int(xcom.ShiftValidatorNum()) {
+	if len(queue) <= int(params.ShiftValidatorNum()) {
 		return queue, nil
 	}
 
@@ -2445,8 +2486,8 @@ func randomOrderValidatorQueue(blockNumber uint64, parentHash common.Hash, queue
 		log.Debug("Call randomOrderValidatorQueue xor", "nodeId", v.NodeId.TerminalString(), "nodeAddress", v.NodeAddress.Hex(), "nonce", hexutil.Encode(preNonces[i]), "xorValue", value)
 	}
 
-	frontPart := orderList[:xcom.ShiftValidatorNum()]
-	backPart := orderList[xcom.ShiftValidatorNum():]
+	frontPart := orderList[:params.ShiftValidatorNum()]
+	backPart := orderList[params.ShiftValidatorNum():]
 
 	sort.Sort(frontPart)
 	sort.Sort(backPart)
@@ -2466,6 +2507,10 @@ func randomOrderValidatorQueue(blockNumber uint64, parentHash common.Hash, queue
 // stats:开始处理被惩罚的节点
 // NotifyPunishedVerifiers
 func (sk *StakingPlugin) SlashCandidates(state xcom.StateDB, blockHash common.Hash, blockNumber uint64, queue ...*staking.SlashNodeItem) error {
+	return sk.slashCandidates(state, blockHash, blockNumber, false, queue...)
+}
+
+func (sk *StakingPlugin) slashCandidates(state xcom.StateDB, blockHash common.Hash, blockNumber uint64, automatic bool, queue ...*staking.SlashNodeItem) error {
 	// Nodes that need to be deleted from the candidate list
 	// Keep governance votes that have been voted
 	invalidNodeIdMap := make(map[enode.IDv0]struct{}, 0)
@@ -2473,7 +2518,7 @@ func (sk *StakingPlugin) SlashCandidates(state xcom.StateDB, blockHash common.Ha
 	invalidRemoveGovNodeIdMap := make(map[enode.IDv0]struct{}, 0)
 
 	for _, slashItem := range queue {
-		needRemove, err := sk.toSlash(state, blockNumber, blockHash, slashItem)
+		needRemove, err := sk.toSlash(state, blockNumber, blockHash, automatic, slashItem)
 		if nil != err {
 			return err
 		}
@@ -2492,7 +2537,7 @@ func (sk *StakingPlugin) SlashCandidates(state xcom.StateDB, blockHash common.Ha
 		}
 		if len(invalidRemoveGovNodeIdMap) > 0 {
 			// notify gov to do somethings
-			if err := gov.NotifyPunishedVerifiers(blockHash, invalidRemoveGovNodeIdMap, state); nil != err {
+			if err := sk.gov.NotifyPunishedVerifiers(blockHash, invalidRemoveGovNodeIdMap, state); nil != err {
 				log.Error("Failed to SlashCandidates: call NotifyPunishedVerifiers of gov is failed", "blockNumber", blockNumber,
 					"blockHash", blockHash.Hex(), "invalidNodeId Size", len(invalidRemoveGovNodeIdMap), "err", err)
 				return err
@@ -2503,7 +2548,7 @@ func (sk *StakingPlugin) SlashCandidates(state xcom.StateDB, blockHash common.Ha
 }
 
 // stats:执行处罚节点的动作
-func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHash common.Hash, slashItem *staking.SlashNodeItem) (bool, error) {
+func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHash common.Hash, automatic bool, slashItem *staking.SlashNodeItem) (bool, error) {
 	log.Debug("Call SlashCandidates: call toSlash", "blockNumber", blockNumber, "blockHash", blockHash.Hex(),
 		"nodeId", slashItem.NodeId.String(), "amount", slashItem.Amount, "slashType", slashItem.SlashType,
 		"benefitAddr", slashItem.BenefitAddr)
@@ -2542,12 +2587,38 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 	// Balance that can only be effective for Slash
 	//惩罚，只影响有效期质押金
 	total := new(big.Int).Add(can.Released, can.RestrictingPlan)
+	hawking := gov.HawkingActive(sk.chainConfig, new(big.Int).SetUint64(blockNumber), state)
+	skipAutomaticShortfall := hawking && automatic && slashItem.SlashType == staking.LowRatio
 
 	if slashItem.Amount != nil && total.Cmp(slashItem.Amount) < 0 {
+		if skipAutomaticShortfall {
+			log.Warn("Skipping automatic zero-production slashing because candidate stake is insufficient",
+				"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(),
+				"candidate total amount", total, "slashing amount", slashItem.Amount)
+			return false, nil
+		}
 		log.Error("Warned to SlashCandidates: the candidate total staking amount is not enough",
 			"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(),
 			"candidate total amount", total, "slashing amount", slashItem.Amount)
 		return needRemove, staking.ErrSlashVonOverflow
+	}
+
+	// After Hawking, reject a shortfall before deleting power or moving
+	// balances. A later error would otherwise leave SnapshotDB and StateDB
+	// half-updated. Before Hawking the check stays after the balance slash.
+	willSlashBalance := !(can.IsLowRatio() && slashItem.SlashType.IsLowRatio())
+	sharesHaveBeenClean := can.IsInvalidLowRatioNotEnough() || can.IsInvalidLowRatioDel() || can.IsInvalidDuplicateSign() || can.IsInvalidWithdrew()
+	if hawking && willSlashBalance && !sharesHaveBeenClean && slashItem.Amount != nil && can.Shares.Cmp(slashItem.Amount) < 0 {
+		if skipAutomaticShortfall {
+			log.Warn("Skipping automatic zero-production slashing because candidate shares are insufficient",
+				"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(),
+				"candidate shares", can.Shares, "slash amount", slashItem.Amount)
+			return false, nil
+		}
+		log.Error("Failed to SlashCandidates: the candidate shares is no enough", "slashType", slashItem.SlashType,
+			"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(), "candidate shares",
+			can.Shares, "slash amount", slashItem.Amount)
+		return needRemove, errCandidateSharesNotEnough
 	}
 
 	// clean the candidate power, first
@@ -2574,7 +2645,7 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 		// slash the balance
 		//stats:首先从已生效的质押金额，来自自有资金，中扣除惩罚
 		if slashBalance.Cmp(common.Big0) > 0 && can.Released.Cmp(common.Big0) > 0 {
-			val, rval, err := slashBalanceFn(slashBalance, can.Released, false, slashItem.SlashType,
+			val, rval, err := sk.slashBalanceFn(slashBalance, can.Released, false, slashItem.SlashType,
 				slashItem.BenefitAddr, can.StakingAddress, state)
 			if nil != err {
 				log.Error("Failed to SlashCandidates: slash Released", "slashed amount", slashBalance,
@@ -2585,7 +2656,7 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 		}
 		//如果还需要扣除惩罚，则从已生效的质押金额，来自锁仓计划，扣除惩罚
 		if slashBalance.Cmp(common.Big0) > 0 && can.RestrictingPlan.Cmp(common.Big0) > 0 {
-			val, rval, err := slashBalanceFn(slashBalance, can.RestrictingPlan, true, slashItem.SlashType,
+			val, rval, err := sk.slashBalanceFn(slashBalance, can.RestrictingPlan, true, slashItem.SlashType,
 				slashItem.BenefitAddr, can.StakingAddress, state)
 			if nil != err {
 				log.Error("Failed to SlashCandidates: slash RestrictingPlan", "slashed amount", slashBalance,
@@ -2604,38 +2675,34 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 			return needRemove, staking.ErrWrongSlashVonCalc
 		}
 
-		sharesHaveBeenClean := func() bool {
-			return (can.IsInvalidLowRatioNotEnough() ||
-				can.IsInvalidLowRatioDel() ||
-				can.IsInvalidDuplicateSign() ||
-				can.IsInvalidWithdrew())
-		}
-
 		// If the shares is zero, don't need to sub shares
-		if !sharesHaveBeenClean() {
+		if !sharesHaveBeenClean {
 			// first slash and no withdrew
 			// sub Shares to effect power
 			if can.Shares.Cmp(slashItem.Amount) >= 0 {
 				can.SubShares(slashItem.Amount)
 			} else {
+				auditStakingShares(state, can, canAddr, can.StakingAddress, "slash_staking", slashItem.Amount)
 				log.Error("Failed to SlashCandidates: the candidate shares is no enough", "slashType", slashItem.SlashType,
 					"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(), "candidate shares",
 					can.Shares, "slash amount", slashItem.Amount)
-				panic("the candidate shares is no enough")
+				return needRemove, errCandidateSharesNotEnough
 			}
 		}
 	}
 
 	// need invalid candidate status
 	// need remove from verifierList
-	needInvalid, needRemove, needReturnHes, changeStatus := handleSlashTypeFn(blockNumber, blockHash, slashItem.SlashType, calcCandidateTotalAmount(can))
+	needInvalid, needRemove, needReturnHes, changeStatus := sk.handleSlashTypeFn(blockNumber, blockHash, slashItem.SlashType, calcCandidateTotalAmount(can))
 
 	log.Debug("Call SlashCandidates: the status", "blockNumber", blockNumber, "needInvalid", needInvalid,
 		"needRemove", needRemove, "needReturnHes", needReturnHes, "current can.Status", can.Status, "need to superpose status", changeStatus)
 
 	//stats:如果节点要被踢出验证人列表（只要犯错，都会被踢出），则要把本结算周期积累的委托收益都转移给节点（相当于本结算周期的有效委托，将不会有委托收益）
 	if needRemove {
-		if err := RewardMgrInstance().ReturnDelegateReward(can.BenefitAddress, can.CurrentEpochDelegateReward, state); err != nil {
+		err := sk.rewardMgr.ReturnDelegateReward(can.BenefitAddress, can.CurrentEpochDelegateReward, state)
+		auditCandidateReward(state, can, "slashing_benefit_payout", hawkingaudit.PayBenefit, err == nil, true)
+		if err != nil {
 			log.Error("Call SlashCandidates:return delegateReward", "err", err)
 		}
 		can.CleanCurrentEpochDelegateReward()
@@ -2656,7 +2723,7 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 		// 退回犹豫期的质押金（来自锁仓合约）
 		if can.RestrictingPlanHes.Cmp(common.Big0) > 0 {
 			// 把质押金返回锁仓合约
-			err := rt.ReturnLockFunds(can.StakingAddress, can.RestrictingPlanHes, state)
+			err := sk.rt.ReturnLockFunds(can.StakingAddress, can.RestrictingPlanHes, state)
 			if nil != err {
 				log.Error("Failed to SlashCandidates on stakingPlugin: call Restricting ReturnLockFunds() is failed",
 					"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "stakingAddr", can.StakingAddress,
@@ -2741,6 +2808,16 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 	return needRemove, nil
 }
 
+func auditStakingShares(state xcom.StateDB, candidate *staking.Candidate, node common.NodeAddress, account common.Address, operation string, amount *big.Int) {
+	if hawkingaudit.Enabled(state) {
+		hawkingaudit.Record(state, hawkingaudit.Event{
+			Kind: "staking_share_check_after_accounting_writes", Operation: operation,
+			Account: account.Hex(), Contract: vm.StakingContractAddr.Hex(), NodeAddress: node.Hex(),
+			StakingBlock: candidate.StakingBlockNum, Amount: amount.String(), Available: candidate.Shares.String(),
+		})
+	}
+}
+
 func (sk *StakingPlugin) removeFromVerifiers(blockNumber uint64, blockHash common.Hash, slashNodeIdMap map[enode.IDv0]struct{}) error {
 	verifier, err := sk.getVerifierList(blockHash, blockNumber, QueryStartNotIrr)
 	if nil != err {
@@ -2775,13 +2852,13 @@ func (sk *StakingPlugin) removeFromVerifiers(blockNumber uint64, blockHash commo
 }
 
 // remain : 所有质押金（包括犹豫期的）
-func handleSlashTypeFn(blockNumber uint64, blockHash common.Hash, slashType staking.CandidateStatus, remain *big.Int) (bool, bool, bool, staking.CandidateStatus) {
+func (sk *StakingPlugin) handleSlashTypeFn(blockNumber uint64, blockHash common.Hash, slashType staking.CandidateStatus, remain *big.Int) (bool, bool, bool, staking.CandidateStatus) {
 	var needInvalid, needRemove, needReturnHes bool // need invalid candidate status And need remove from verifierList,Refund of staked deposits during hesitation period
 	var changeStatus staking.CandidateStatus        // need to add this status
 
 	switch slashType {
 	case staking.LowRatio:
-		if ok, _ := CheckStakeThreshold(blockNumber, blockHash, remain); !ok {
+		if ok, _ := sk.CheckStakeThreshold(blockNumber, blockHash, remain); !ok {
 			changeStatus |= staking.NotEnough
 			//需要解质押时（意味着要删除节点信息），未生效的质押要立刻退回
 			needReturnHes = true
@@ -2807,7 +2884,7 @@ func handleSlashTypeFn(blockNumber uint64, blockHash common.Hash, slashType stak
 	return needInvalid, needRemove, needReturnHes, changeStatus
 }
 
-func slashBalanceFn(slashAmount, canBalance *big.Int, isNotify bool, slashType staking.CandidateStatus, benefitAddr, stakingAddr common.Address, state xcom.StateDB) (*big.Int, *big.Int, error) {
+func (sk *StakingPlugin) slashBalanceFn(slashAmount, canBalance *big.Int, isNotify bool, slashType staking.CandidateStatus, benefitAddr, stakingAddr common.Address, state xcom.StateDB) (*big.Int, *big.Int, error) {
 	// check zero value
 	// If there is a zero value, no logic is done.
 	if canBalance.Cmp(common.Big0) == 0 || slashAmount.Cmp(common.Big0) == 0 {
@@ -2826,7 +2903,7 @@ func slashBalanceFn(slashAmount, canBalance *big.Int, isNotify bool, slashType s
 		}
 
 		if isNotify {
-			err := rt.SlashingNotify(stakingAddr, canBalance, state)
+			err := sk.rt.SlashingNotify(stakingAddr, canBalance, state)
 			if nil != err {
 				return slashAmountTmp, balanceTmp, err
 			}
@@ -2843,7 +2920,7 @@ func slashBalanceFn(slashAmount, canBalance *big.Int, isNotify bool, slashType s
 		}
 
 		if isNotify {
-			err := rt.SlashingNotify(stakingAddr, slashAmount, state)
+			err := sk.rt.SlashingNotify(stakingAddr, slashAmount, state)
 			if nil != err {
 				return slashAmountTmp, balanceTmp, err
 			}
@@ -3048,7 +3125,7 @@ func lazyCalcStakeAmount(epoch uint64, can *staking.CandidateMutable) {
 	log.Debug("lazyCalcStakeAmount before", "current epoch", epoch, "canMutable", can)
 
 	// If it is during the same hesitation period, short circuit
-	if sub < xcom.HesitateRatio() {
+	if sub < params.HesitateRatio() {
 		return
 	}
 
@@ -3076,7 +3153,7 @@ func lazyCalcNodeTotalDelegateAmount(epoch uint64, can *staking.CandidateMutable
 	log.Debug("lazyCalcNodeTotalDelegateAmount before", "current epoch", epoch, "canMutable", can)
 
 	// If it is during the same hesitation period, short circuit
-	if sub < xcom.HesitateRatio() { //相当于在这个sub周期内，累计的待生效委托，是否可以转成有效委托。
+	if sub < params.HesitateRatio() { //相当于在这个sub周期内，累计的待生效委托，是否可以转成有效委托。
 		return false
 	}
 	if can.DelegateTotalHes.Cmp(common.Big0) > 0 {
@@ -3104,7 +3181,7 @@ func lazyCalcDelegateAmount(epoch uint64, del *staking.Delegation) {
 	log.Debug("lazyCalcDelegateAmount before", "epoch", epoch, "del", del)
 
 	// If it is during the same hesitation period, short circuit
-	if sub < xcom.HesitateRatio() {
+	if sub < params.HesitateRatio() {
 		return
 	}
 
@@ -3241,8 +3318,8 @@ func (svs newSortValidatorQueue) Swap(i, j int) {
 // validatorList：Waiting for the elected node
 // nonce：Vrf proof of the current block
 // parentHash：Parent block hash
-func vrfElection(validatorList staking.ValidatorQueue, shiftLen int, nonce []byte, parentHash common.Hash, blockNumber uint64, copernicus bool) (staking.ValidatorQueue, error) {
-	preNonces, err := handler.GetVrfHandlerInstance().Load(parentHash)
+func (sk *StakingPlugin) vrfElection(validatorList staking.ValidatorQueue, shiftLen int, nonce []byte, parentHash common.Hash, blockNumber uint64, copernicus bool) (staking.ValidatorQueue, error) {
+	preNonces, err := handler.NewVrfHandlerOnce(sk.db.GetDB()).Load(parentHash)
 	if nil != err {
 		return nil, err
 	}
@@ -3294,9 +3371,9 @@ func probabilityElection(validatorList staking.ValidatorQueue, shiftLen int, cur
 
 	var p float64
 	if copernicus {
-		p = xcom.CalcPV110(totalSqrtWeightsFloat)
+		p = params.CalcPV110(totalSqrtWeightsFloat)
 	} else {
-		p = xcom.CalcP(totalWeightsFloat, totalSqrtWeightsFloat)
+		p = params.CalcP(totalWeightsFloat, totalSqrtWeightsFloat)
 	}
 
 	shuffleSeed := new(big.Int).SetBytes(preNonces[0]).Int64()
@@ -3853,7 +3930,7 @@ func (sk *StakingPlugin) setVerifierListByIndex(blockNumber uint64, blockHash co
 
 func (sk *StakingPlugin) addUnStakeItem(state xcom.StateDB, blockNumber uint64, blockHash common.Hash, epoch uint64,
 	nodeId enode.IDv0, canAddr common.NodeAddress, stakingBlockNum uint64) error {
-	endVoteNum, err := gov.GetMaxEndVotingBlock(nodeId, blockHash, state)
+	endVoteNum, err := sk.gov.GetMaxEndVotingBlock(nodeId, blockHash, state)
 	if nil != err {
 		return err
 	}
@@ -3862,7 +3939,7 @@ func (sk *StakingPlugin) addUnStakeItem(state xcom.StateDB, blockNumber uint64, 
 		maxEndVoteEpoch = xutil.CalculateEpoch(endVoteNum)
 	}
 
-	duration, err := gov.GovernUnStakeFreezeDuration(blockNumber, blockHash)
+	duration, err := sk.gov.GovernUnStakeFreezeDuration(blockNumber, blockHash)
 	if nil != err {
 		return err
 	}
@@ -3893,7 +3970,7 @@ func (sk *StakingPlugin) addUnStakeItem(state xcom.StateDB, blockNumber uint64, 
 
 func (sk *StakingPlugin) addRecoveryUnStakeItem(blockNumber uint64, blockHash common.Hash, nodeId enode.IDv0,
 	canAddr common.NodeAddress, stakingBlockNum uint64) error {
-	duration, err := gov.GovernZeroProduceFreezeDuration(blockNumber, blockHash)
+	duration, err := sk.gov.GovernZeroProduceFreezeDuration(blockNumber, blockHash)
 	if nil != err {
 		return err
 	}
@@ -3919,7 +3996,7 @@ func (sk *StakingPlugin) storeRoundValidatorAddrs(blockNumber uint64, blockHash 
 	nextRound := xutil.CalculateRound(nextStart)
 	nextEpoch := xutil.CalculateEpoch(nextStart)
 
-	evidenceAge, err := gov.GovernMaxEvidenceAge(blockNumber, blockHash)
+	evidenceAge, err := sk.gov.GovernMaxEvidenceAge(blockNumber, blockHash)
 	if nil != err {
 		log.Error("Failed to storeRoundValidatorAddrs, query Gov SlashFractionDuplicateSign is failed", "blockNumber", blockNumber, "blockHash", blockHash.TerminalString(),
 			"err", err)
@@ -4007,11 +4084,11 @@ func calcDelegateTotalAmount(del *staking.Delegation) *big.Int {
 	return new(big.Int).Add(release, restrictingPlan)
 }
 
-func calcRealRefund(blockNumber uint64, blockHash common.Hash, realTotal, amount *big.Int) *big.Int {
+func (sk *StakingPlugin) calcRealRefund(blockNumber uint64, blockHash common.Hash, realTotal, amount *big.Int) *big.Int {
 	var refundAmount *big.Int
 	sub := new(big.Int).Sub(realTotal, amount)
 	// When the sub less than threshold
-	if ok, _ := CheckOperatingThreshold(blockNumber, blockHash, sub); !ok {
+	if ok, _ := sk.CheckOperatingThreshold(blockNumber, blockHash, sub); !ok {
 		refundAmount = realTotal
 	} else {
 		refundAmount = amount
@@ -4046,8 +4123,8 @@ func buildCanHex(can *staking.Candidate) *staking.CandidateHex {
 	}
 }
 
-func CheckStakeThreshold(blockNumber uint64, blockHash common.Hash, stake *big.Int) (bool, *big.Int) {
-	threshold, err := gov.GovernStakeThreshold(blockNumber, blockHash)
+func (sk *StakingPlugin) CheckStakeThreshold(blockNumber uint64, blockHash common.Hash, stake *big.Int) (bool, *big.Int) {
+	threshold, err := sk.gov.GovernStakeThreshold(blockNumber, blockHash)
 	if nil != err {
 		log.Error("Failed to CheckStakeThreshold, query governParams is failed", "err", err)
 		return false, common.Big0
@@ -4056,8 +4133,8 @@ func CheckStakeThreshold(blockNumber uint64, blockHash common.Hash, stake *big.I
 	return stake.Cmp(threshold) >= 0, threshold
 }
 
-func CheckOperatingThreshold(blockNumber uint64, blockHash common.Hash, balance *big.Int) (bool, *big.Int) {
-	threshold, err := gov.GovernOperatingThreshold(blockNumber, blockHash)
+func (sk *StakingPlugin) CheckOperatingThreshold(blockNumber uint64, blockHash common.Hash, balance *big.Int) (bool, *big.Int) {
+	threshold, err := sk.gov.GovernOperatingThreshold(blockNumber, blockHash)
 	if nil != err {
 		log.Error("Failed to CheckOperatingThreshold, query governParams is failed", "err", err)
 		return false, common.Big0

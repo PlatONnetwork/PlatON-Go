@@ -33,6 +33,7 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/x/plugin"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/common/hawkingaudit"
 	"github.com/PlatONnetwork/PlatON-Go/crypto"
 	"github.com/PlatONnetwork/PlatON-Go/params"
 )
@@ -59,8 +60,22 @@ type (
 )
 
 // run runs the given contract and takes care of running precompiles with a fallback to the byte code interpreter.
-func run(evm *EVM, contract *Contract, input []byte, readOnly bool) ([]byte, error) {
+func run(evm *EVM, contract *Contract, input []byte, readOnly bool) (output []byte, runErr error) {
+	// CALL from a STATICCALL frame passes readOnly=false into Call. The parent
+	// interpreter still has the static flag; after Hawking child precompiles and
+	// WASM must see it. Before Hawking a nested WASM frame stays writable.
+	if !readOnly {
+		var inherited bool
+		switch in := evm.interpreter.(type) {
+		case *EVMInterpreter:
+			inherited = in.readOnly
+		case *WASMInterpreter:
+			inherited = in.readOnly
+		}
+		readOnly = inherited && (evm.chainRules.IsHawking || gov.NewGov(evm.SnapshotDB).Gte160VersionState(evm.StateDB))
+	}
 	if contract.CodeAddr != nil {
+		gov := gov.NewGov(evm.SnapshotDB)
 		precompiles := PrecompiledContractsByzantium
 		if gov.Gte150VersionState(evm.StateDB) {
 			precompiles = PrecompiledContractsBerlin2
@@ -80,6 +95,36 @@ func run(evm *EVM, contract *Contract, input []byte, readOnly bool) ([]byte, err
 		}
 
 		if p := platONPrecompiledContracts[*contract.CodeAddr]; p != nil {
+			hawking := evm.chainRules.IsHawking || gov.Gte160VersionState(evm.StateDB)
+			// After Hawking (1.6.0): stateful PlatON system contracts authorize
+			// mutations via Contract.CallerAddress. Reject DELEGATECALL/CALLCODE
+			// deputy frames (Address != CodeAddr), and in read-only frames allow
+			// only query methods, so confused-deputy theft and read-only writes
+			// are closed while view wrappers keep working.
+			// Pre-Hawking execution is unchanged for historical replay.
+			if hawking {
+				switch p.(type) {
+				case *StakingContract, *RestrictingContract, *SlashingContract, *GovContract, *DelegateRewardContract, *validatorInnerContract:
+					if *contract.CodeAddr != contract.Address() || (readOnly && !isPlatONQuery(p, input)) {
+						return nil, ErrWriteProtection
+					}
+				}
+			} else if hawkingaudit.Enabled(evm.StateDB) {
+				switch p.(type) {
+				case *StakingContract, *RestrictingContract, *SlashingContract, *DelegateRewardContract:
+					static := readOnly || evm.auditReadOnly
+					if (*contract.CodeAddr != contract.Address() || static) && !isPlatONQuery(p, input) {
+						if finish := evm.startLegacySystemContractAudit(contract, input, static); finish != nil {
+							defer func() {
+								if runErr == nil {
+									finish()
+								}
+							}()
+						}
+					}
+				}
+			}
+
 			switch p.(type) {
 			case *vrf:
 				return RunPrecompiledContract(&vrf{Evm: evm}, input, contract)
@@ -94,36 +139,38 @@ func run(evm *EVM, contract *Contract, input []byte, readOnly bool) ([]byte, err
 
 			case *StakingContract:
 				staking := &StakingContract{
-					Plugin:   plugin.StakingInstance(),
+					Plugin:   plugin.NewStakingPluginOnce(evm.SnapshotDB),
 					Contract: contract,
 					Evm:      evm,
 				}
 				return RunPlatONPrecompiledContract(staking, input, contract)
 			case *RestrictingContract:
 				restricting := &RestrictingContract{
-					Plugin:   plugin.RestrictingInstance(),
+					Plugin:   plugin.NewRestrictingPlugin(evm.SnapshotDB),
 					Contract: contract,
 					Evm:      evm,
 				}
 				return RunPlatONPrecompiledContract(restricting, input, contract)
 			case *SlashingContract:
 				slashing := &SlashingContract{
-					Plugin:   plugin.SlashInstance(),
+					Plugin:   plugin.NewSlashingPlugin(evm.SnapshotDB),
 					Contract: contract,
 					Evm:      evm,
 				}
 				return RunPlatONPrecompiledContract(slashing, input, contract)
 			case *GovContract:
 				govContract := &GovContract{
-					Plugin:   plugin.GovPluginInstance(),
+					Plugin:   plugin.NewGovPlugin(evm.SnapshotDB),
+					Gov:      gov,
 					Contract: contract,
 					Evm:      evm,
 				}
 				return RunPlatONPrecompiledContract(govContract, input, contract)
 			case *DelegateRewardContract:
+				skt := plugin.NewStakingPluginOnce(evm.SnapshotDB)
 				delegateRewardContract := &DelegateRewardContract{
-					Plugin:    plugin.RewardMgrInstance(),
-					stkPlugin: plugin.StakingInstance(),
+					Plugin:    plugin.NewRewardMgrPlugin(evm.SnapshotDB, skt),
+					stkPlugin: skt,
 					Contract:  contract,
 					Evm:       evm,
 				}
@@ -208,6 +255,8 @@ type EVM struct {
 	SnapshotDB snapshotdb.DB
 	// Depth is the current call stack
 	depth int
+	// Tracks the full static subtree for auditing legacy execution.
+	auditReadOnly bool
 
 	// chainConfig contains information about the current chain
 	chainConfig *params.ChainConfig
@@ -226,7 +275,8 @@ type EVM struct {
 	// callGasTemp holds the gas available for the current call. This is needed because the
 	// available gas is calculated in gasCall* according to the 63/64 rule and later
 	// applied in opCall*.
-	callGasTemp uint64
+	callGasTemp    uint64
+	wasmSimulation *wasmSimulation
 }
 
 // NewEVM returns a new EVM. The returned EVM is not thread safe and should
@@ -254,6 +304,7 @@ func NewEVM(blockCtx BlockContext, txCtx TxContext, snapshotDB snapshotdb.DB, st
 func (evm *EVM) Reset(txCtx TxContext, statedb StateDB) {
 	evm.TxContext = txCtx
 	evm.StateDB = statedb
+	evm.wasmSimulation = nil
 }
 
 func (evm *EVM) RevertToDBSnapshot(snapshotDBID, stateDBID int) {
@@ -316,7 +367,7 @@ func (evm *EVM) Call(invokedByContract bool, caller ContractRef, addr common.Add
 	)
 	if !evm.StateDB.Exist(addr) {
 		precompiles := PrecompiledContractsByzantium
-		gte150 := gov.Gte150VersionState(evm.StateDB)
+		gte150 := gov.NewGov(evm.SnapshotDB).Gte150VersionState(evm.StateDB)
 		if gte150 {
 			precompiles = PrecompiledContractsBerlin2
 		} else if evm.chainRules.IsHubble {
@@ -338,6 +389,9 @@ func (evm *EVM) Call(invokedByContract bool, caller ContractRef, addr common.Add
 		evm.StateDB.CreateAccount(addr)
 	}
 	evm.Context.Transfer(evm.StateDB, caller.Address(), to.Address(), value)
+	if evm.auditReadOnly && caller.Address() != addr {
+		evm.auditReadOnlyTransfer("call", caller.Address(), addr, value)
+	}
 
 	// Initialise a new contract and set the code that is to be used by the EVM.
 	// The contract is a scoped environment for this execution context only.
@@ -540,6 +594,11 @@ func (evm *EVM) StaticCall(caller ContractRef, addr common.Address, input []byte
 	// When an error was returned by the EVM or when setting the creation code
 	// above we revert to the snapshot and consume any gas remaining. Additionally
 	// when we're in Homestead this also counts for code storage gas errors.
+	if !evm.auditReadOnly && hawkingaudit.Enabled(evm.StateDB) &&
+		!gov.HawkingActive(evm.chainConfig, evm.Context.BlockNumber, evm.StateDB) {
+		evm.auditReadOnly = true
+		defer func() { evm.auditReadOnly = false }()
+	}
 	ret, err = run(evm, contract, input, true)
 	if err != nil {
 		evm.RevertToDBSnapshot(snapshotForSnapshotDB, snapshotForStateDB)
@@ -589,7 +648,7 @@ func (evm *EVM) create(invokedByContract bool, caller ContractRef, codeAndHash *
 	evm.StateDB.SetNonce(caller.Address(), nonce+1)
 	// We add this to the access list _before_ taking a snapshot. Even if the creation fails,
 	// the access-list change should not be rolled back
-	if gov.Gte150VersionState(evm.StateDB) {
+	if gov.NewGov(evm.SnapshotDB).Gte150VersionState(evm.StateDB) {
 		evm.StateDB.AddAddressToAccessList(address)
 	}
 	// Ensure there's no existing contract already at the designated address
@@ -603,6 +662,7 @@ func (evm *EVM) create(invokedByContract bool, caller ContractRef, codeAndHash *
 	evm.StateDB.SetNonce(address, 1)
 
 	evm.Context.Transfer(evm.StateDB, caller.Address(), address, value)
+	evm.auditReadOnlyTransfer("create", caller.Address(), address, value)
 
 	//收集隐含转账交易。这里 address 是个合约地址，不会是内置合约地址，所以不需考虑收集内置合约交易（PPOS交易）
 	if invokedByContract && value.Sign() > 0 {
@@ -626,7 +686,7 @@ func (evm *EVM) create(invokedByContract bool, caller ContractRef, codeAndHash *
 	ret, err := run(evm, contract, nil, false)
 
 	// Reject code starting with 0xEF if EIP-3541 is enabled.
-	if err == nil && len(ret) >= 1 && ret[0] == 0xEF && gov.Gte150VersionState(evm.StateDB) {
+	if err == nil && len(ret) >= 1 && ret[0] == 0xEF && gov.NewGov(evm.SnapshotDB).Gte150VersionState(evm.StateDB) {
 		err = ErrInvalidCode
 	}
 

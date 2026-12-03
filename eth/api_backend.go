@@ -42,6 +42,7 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/miner"
 	"github.com/PlatONnetwork/PlatON-Go/params"
 	"github.com/PlatONnetwork/PlatON-Go/rpc"
+	"github.com/PlatONnetwork/PlatON-Go/x/gov"
 )
 
 // EthAPIBackend implements ethapi.Backend for full nodes
@@ -160,8 +161,12 @@ func (b *EthAPIBackend) PendingBlockAndReceipts() (*types.Block, types.Receipts)
 func (b *EthAPIBackend) StateAndHeaderByNumber(ctx context.Context, blockNr rpc.BlockNumber) (*state.StateDB, *types.Header, error) {
 	// Pending state is only known by the miner
 	if blockNr == rpc.PendingBlockNumber {
-		block, state := b.eth.miner.Pending()
-		return state, block.Header(), nil
+		block, statedb := b.eth.miner.Pending()
+		header := block.Header()
+		if statedb != nil {
+			statedb.SetHawkingStorageMigration(gov.HawkingActive(b.ChainConfig(), header.Number, statedb))
+		}
+		return statedb, header, nil
 	}
 	// Otherwise resolve the block number and return its state
 	header, err := b.HeaderByNumber(ctx, blockNr)
@@ -171,8 +176,16 @@ func (b *EthAPIBackend) StateAndHeaderByNumber(ctx context.Context, blockNr rpc.
 	if header == nil {
 		return nil, nil, errors.New("header not found")
 	}
-	stateDb, err := b.eth.BlockChain().StateAt(header.Root)
-	return stateDb, header, err
+	return b.stateAtHeader(header)
+}
+
+func (b *EthAPIBackend) stateAtHeader(header *types.Header) (*state.StateDB, *types.Header, error) {
+	statedb, err := b.eth.BlockChain().StateAt(header.Root)
+	if err != nil {
+		return nil, header, err
+	}
+	statedb.SetHawkingStorageMigration(gov.HawkingActive(b.ChainConfig(), header.Number, statedb))
+	return statedb, header, nil
 }
 
 func (b *EthAPIBackend) StateAndHeaderByNumberOrHash(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (*state.StateDB, *types.Header, error) {
@@ -190,8 +203,7 @@ func (b *EthAPIBackend) StateAndHeaderByNumberOrHash(ctx context.Context, blockN
 		if blockNrOrHash.RequireCanonical && b.eth.blockchain.GetCanonicalHash(header.Number.Uint64()) != hash {
 			return nil, nil, errors.New("hash is not currently canonical")
 		}
-		stateDb, err := b.eth.BlockChain().StateAt(header.Root)
-		return stateDb, header, err
+		return b.stateAtHeader(header)
 	}
 	return nil, nil, errors.New("invalid arguments; neither block nor hash specified")
 }
@@ -205,12 +217,20 @@ func (b *EthAPIBackend) GetLogs(ctx context.Context, hash common.Hash, number ui
 }
 
 func (b *EthAPIBackend) GetEVM(ctx context.Context, msg core.Message, state *state.StateDB, header *types.Header, vmConfig *vm.Config) (*vm.EVM, func() error, error) {
-	if vmConfig == nil {
-		vmConfig = b.eth.blockchain.GetVMConfig()
+	chain := b.eth.BlockChain()
+	chainVMConfig := chain.GetVMConfig()
+	config := *chainVMConfig
+	if vmConfig != nil {
+		config = *vmConfig
+		if config.WasmType == vm.Unknown {
+			config.WasmType = chainVMConfig.WasmType
+		}
 	}
+	config.Simulation = true
 	txContext := core.NewEVMTxContext(msg)
-	context := core.NewEVMBlockContext(header, b.eth.BlockChain())
-	return vm.NewEVM(context, txContext, snapshotdb.Instance(), state, b.eth.blockchain.Config(), *vmConfig), state.Error, nil
+	blockContext := core.NewEVMBlockContext(header, chain)
+	blockContext.Ctx = ctx
+	return vm.NewEVM(blockContext, txContext, snapshotdb.Instance(), state, chain.Config(), config), state.Error, nil
 }
 
 func (b *EthAPIBackend) SubscribeRemovedLogsEvent(ch chan<- core.RemovedLogsEvent) event.Subscription {
@@ -358,10 +378,10 @@ func (b *EthAPIBackend) StartMining() error {
 	return b.eth.StartMining()
 }
 
-func (b *EthAPIBackend) StateAtBlock(ctx context.Context, block *types.Block, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, tracers.StateReleaseFunc, error) {
+func (b *EthAPIBackend) StateAtBlock(ctx context.Context, block *types.Block, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, snapshotdb.DB, tracers.StateReleaseFunc, error) {
 	return b.eth.StateAtBlock(ctx, block, reexec, base, readOnly, preferDisk)
 }
 
-func (b *EthAPIBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int, reexec uint64) (core.Message, vm.BlockContext, *state.StateDB, tracers.StateReleaseFunc, error) {
+func (b *EthAPIBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int, reexec uint64) (core.Message, vm.BlockContext, *state.StateDB, snapshotdb.DB, tracers.StateReleaseFunc, error) {
 	return b.eth.stateAtTransaction(ctx, block, txIndex, reexec)
 }

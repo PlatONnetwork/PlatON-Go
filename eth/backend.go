@@ -20,6 +20,8 @@ package eth
 import (
 	"errors"
 	"fmt"
+	"github.com/PlatONnetwork/PlatON-Go/core/state"
+	"github.com/PlatONnetwork/PlatON-Go/trie"
 	"math/big"
 	"os"
 	"sync"
@@ -58,7 +60,6 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/x/gov"
 	vrfhandler "github.com/PlatONnetwork/PlatON-Go/x/handler"
 	xplugin "github.com/PlatONnetwork/PlatON-Go/x/plugin"
-	"github.com/PlatONnetwork/PlatON-Go/x/xcom"
 )
 
 // Ethereum implements the Ethereum full node service.
@@ -73,8 +74,8 @@ type Ethereum struct {
 	snapDialCandidates enode.Iterator
 
 	// DB interfaces
-	chainDb ethdb.Database // Block chain database
-
+	chainDb        ethdb.Database // Block chain database
+	traceDb        state.Database
 	eventMux       *event.TypeMux
 	engine         consensus.Engine
 	accountManager *accounts.Manager
@@ -127,7 +128,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	}
 	snapshotdb.SetDBOptions(config.DatabaseCache, config.DatabaseHandles)
 
-	snapshotBaseDB, err := snapshotdb.Open(stack.ResolvePath(snapshotdb.DBPath), config.DatabaseCache, config.DatabaseHandles, true)
+	snapshotBaseDB, err := snapshotdb.Open(stack.ResolvePath(snapshotdb.DBPath), config.DatabaseCache, config.DatabaseHandles, true, config.SnapshotArchive)
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +181,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 				return nil, err
 			}
 
-			snapshotBaseDB, err = snapshotdb.Open(stack.ResolvePath(snapshotdb.DBPath), config.DatabaseCache, config.DatabaseHandles, true)
+			snapshotBaseDB, err = snapshotdb.Open(stack.ResolvePath(snapshotdb.DBPath), config.DatabaseCache, config.DatabaseHandles, true, config.SnapshotArchive)
 			if err != nil {
 				return nil, err
 			}
@@ -231,6 +232,22 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	if err != nil {
 		return nil, err
 	}
+	signerConfig := genesisChainConfig
+	if config.Genesis != nil && config.Genesis.Config != nil {
+		signerConfig, err = core.ResolveInnerAdminConfig(chainDb, genesisChainConfig, config.Genesis.Config)
+		if err != nil {
+			snapshotBaseDB.Close()
+			chainDb.Close()
+			return nil, err
+		}
+	}
+	if signerConfig.Cbft != nil && signerConfig.Cbft.ValidatorMode == common.INNER_VALIDATOR_MODE && config.Miner.InnerAdminKeyFile != "" {
+		if err := config.Miner.LoadInnerSigner(stack.ResolvePath(config.Miner.InnerAdminKeyFile), signerConfig); err != nil {
+			snapshotBaseDB.Close()
+			chainDb.Close()
+			return nil, fmt.Errorf("load inner validator signer: %w", err)
+		}
+	}
 	if genesisChainConfig.Cbft.Period == 0 || genesisChainConfig.Cbft.Amount == 0 {
 		genesisChainConfig.Cbft.Period = config.CbftConfig.Period
 		genesisChainConfig.Cbft.Amount = config.CbftConfig.Amount
@@ -240,6 +257,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	eth := &Ethereum{
 		config:            config,
 		chainDb:           chainDb,
+		traceDb:           state.NewDatabaseWithConfig(chainDb, &trie.Config{Cache: 128}), //fixed to 128Mb
 		eventMux:          stack.EventMux(),
 		accountManager:    stack.AccountManager(),
 		engine:            ethconfig.CreateConsensusEngine(stack, genesisChainConfig, config.Miner.Noverify, chainDb, &config.CbftConfig, stack.EventMux()),
@@ -311,15 +329,13 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		if err != nil {
 			return nil, err
 		}
-		ActiveVersionList, err := gov.GetCurrentActiveVersionList(state)
+		ActiveVersionList, err := gov.NewGov(snapshotBaseDB).GetCurrentActiveVersionList(state)
 		if err != nil {
 			return nil, err
 		}
-		if len(ActiveVersionList) > 0 {
-			if ActiveVersionList[0].ActiveVersion == params.FORKVERSION_1_5_0 {
-				eth.blockchain.Config().SetPauliBlock(new(big.Int).SetUint64(ActiveVersionList[0].ActiveBlock))
-				log.Info("Initialised chain configuration for 1.5.0", "config", eth.blockchain.Config())
-			}
+		if block, ok := gov.ActiveBlockOf(ActiveVersionList, params.FORKVERSION_1_5_0); ok {
+			eth.blockchain.Config().SetPauliBlock(new(big.Int).SetUint64(block))
+			log.Info("Initialised chain configuration for 1.5.0", "config", eth.blockchain.Config())
 		}
 	}
 
@@ -339,7 +355,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	currentBlock := eth.blockchain.CurrentBlock()
 	currentNumber := currentBlock.NumberU64()
 	currentHash := currentBlock.Hash()
-	gasCeil, err := gov.GovernMaxBlockGasLimit(currentNumber, currentHash, snapshotBaseDB)
+	gasCeil, err := gov.NewGov(snapshotBaseDB).GovernMaxBlockGasLimit(currentNumber, currentHash, snapshotBaseDB)
 	if err := snapshotBaseDB.Close(); err != nil {
 		return nil, err
 	}
@@ -373,7 +389,10 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		} else if eth.blockchain.Config().Cbft.ValidatorMode == common.INNER_VALIDATOR_MODE {
 			blocksPerNode := int(eth.blockchain.Config().Cbft.Amount)
 			offset := blocksPerNode * 2
-			agency = validator.NewInnerAgency(eth.blockchain.Config().Cbft.InitialNodes, eth.blockchain, blocksPerNode, offset)
+			agency = &innerValidatorAgency{
+				Agency:  validator.NewInnerAgency(eth.blockchain.Config().Cbft.InitialNodes, eth.blockchain, blocksPerNode, offset),
+				backend: eth,
+			}
 			reactor.Start(common.INNER_VALIDATOR_MODE)
 		} else if eth.blockchain.Config().Cbft.ValidatorMode == common.PPOS_VALIDATOR_MODE {
 			reactor.Start(common.PPOS_VALIDATOR_MODE)
@@ -385,16 +404,27 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 
 			//register Govern parameter verifiers
 			gov.RegisterGovernParamVerifiers()
-		}
 
-		if err := recoverSnapshotDB(blockChainCache); err != nil {
-			log.Error("recover SnapshotDB fail", "error", err)
-			return nil, errors.New("Failed to recover SnapshotDB")
+			// Replay the per-block SnapshotDB data maintained by the PPOS reactor.
+			if err := recoverSnapshotDB(blockChainCache); err != nil {
+				log.Error("recover SnapshotDB fail", "error", err)
+				return nil, errors.New("Failed to recover SnapshotDB")
+			}
 		}
 
 		if err := engine.Start(eth.blockchain, blockChainCache, eth.txPool, agency); err != nil {
 			log.Error("Init cbft consensus engine fail", "error", err)
-			return nil, errors.New("Failed to init cbft consensus engine")
+			if _, ok := agency.(*innerValidatorAgency); ok {
+				blockChainCache.Stop()
+				eth.bloomIndexer.Close()
+				eth.txPool.Stop()
+				eth.miner.Close()
+				eth.blockchain.Stop()
+				reactor.Close()
+				snapshotdb.Close()
+				chainDb.Close()
+			}
+			return nil, fmt.Errorf("failed to init cbft consensus engine: %w", err)
 		}
 	} else {
 		log.Crit("engin not good")
@@ -458,13 +488,47 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	return eth, nil
 }
 
+type innerValidatorAgency struct {
+	consensus.Agency
+	backend *Ethereum
+}
+
+func (a *innerValidatorAgency) CheckLocalValidator() error {
+	chain := a.backend.blockchain
+	cfg := chain.Config()
+	signer := &a.backend.config.Miner
+	// A matching explicit admin works on either side of activation.
+	if err := signer.ValidateInnerSigner(cfg, false); err != nil || cfg.InnerAdminAddress() != (common.Address{}) {
+		return err
+	}
+	head := chain.CurrentBlock()
+	if cfg.HawkingBlock != nil || cfg.IsHawking(head.Number()) {
+		return signer.ValidateInnerSigner(cfg, true)
+	}
+	st, err := chain.StateAt(head.Root())
+	if err != nil {
+		return err
+	}
+	versions, err := gov.NewGov(nil).GetCurrentActiveVersionList(st)
+	if err != nil {
+		return err
+	}
+	if err := st.Error(); err != nil {
+		return err
+	}
+	return signer.ValidateInnerSigner(cfg, len(versions) != 0 && gov.Gte160Version(versions[0].ActiveVersion))
+}
+
 func recoverSnapshotDB(blockChainCache *core.BlockChainCache) error {
 	sdb := snapshotdb.Instance()
 	ch := sdb.GetCurrent().GetHighest(false).Num.Uint64()
-	blockChanHegiht := blockChainCache.CurrentHeader().Number.Uint64()
-	if ch < blockChanHegiht {
-		for i := ch + 1; i <= blockChanHegiht; i++ {
+	executedHeight := blockChainCache.BlockChain.CurrentBlock().NumberU64()
+	if ch < executedHeight {
+		for i := ch + 1; i <= executedHeight; i++ {
 			block, parentBlock := blockChainCache.GetBlockByNumber(i), blockChainCache.GetBlockByNumber(i-1)
+			if block == nil || parentBlock == nil {
+				return fmt.Errorf("missing block or parent while recovering snapshot at block %d", i)
+			}
 			log.Debug("snapshotdb recover block from blockchain", "num", block.Number(), "hash", block.Hash())
 			if err := blockChainCache.Execute(block, parentBlock); err != nil {
 				log.Error("snapshotdb recover block from blockchain  execute fail", "error", err)
@@ -685,15 +749,16 @@ func (s *Ethereum) Stop() error {
 // RegisterPlugin one by one
 func handlePlugin(reactor *core.BlockChainReactor, chainDB ethdb.Database, chainConfig *params.ChainConfig, isValidatorsHistory bool) {
 	xplugin.RewardMgrInstance().SetCurrentNodeID(reactor.NodeId)
-	reactor.RegisterPlugin(xcom.SlashingRule, xplugin.SlashInstance())
+
+	reactor.RegisterPlugin(params.SlashingRule, xplugin.SlashInstance())
 	xplugin.SlashInstance().SetDecodeEvidenceFun(evidence.NewEvidence)
-	reactor.RegisterPlugin(xcom.StakingRule, xplugin.StakingInstance())
-	reactor.RegisterPlugin(xcom.RestrictingRule, xplugin.RestrictingInstance())
-	reactor.RegisterPlugin(xcom.RewardRule, xplugin.RewardMgrInstance())
+	reactor.RegisterPlugin(params.StakingRule, xplugin.StakingInstance())
+	reactor.RegisterPlugin(params.RestrictingRule, xplugin.RestrictingInstance())
+	reactor.RegisterPlugin(params.RewardRule, xplugin.RewardMgrInstance())
 
 	xplugin.GovPluginInstance().SetChainID(reactor.GetChainID())
 	xplugin.GovPluginInstance().SetChainDB(chainDB)
-	reactor.RegisterPlugin(xcom.GovernanceRule, xplugin.GovPluginInstance())
+	reactor.RegisterPlugin(params.GovernanceRule, xplugin.GovPluginInstance())
 
 	xplugin.StakingInstance().SetChainDB(chainDB, chainDB)
 	xplugin.StakingInstance().SetChainConfig(chainConfig)
@@ -703,6 +768,6 @@ func handlePlugin(reactor *core.BlockChainReactor, chainDB ethdb.Database, chain
 	}
 
 	// set rule order
-	reactor.SetBeginRule([]int{xcom.StakingRule, xcom.SlashingRule, xcom.CollectDeclareVersionRule, xcom.GovernanceRule})
-	reactor.SetEndRule([]int{xcom.CollectDeclareVersionRule, xcom.RestrictingRule, xcom.RewardRule, xcom.GovernanceRule, xcom.StakingRule})
+	reactor.SetBeginRule([]int{params.StakingRule, params.SlashingRule, params.CollectDeclareVersionRule, params.GovernanceRule})
+	reactor.SetEndRule([]int{params.CollectDeclareVersionRule, params.RestrictingRule, params.RewardRule, params.GovernanceRule, params.StakingRule})
 }

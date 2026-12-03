@@ -21,6 +21,7 @@ import (
 	"math/big"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/crypto"
 	"github.com/PlatONnetwork/PlatON-Go/rlp"
 )
 
@@ -34,6 +35,10 @@ type Account struct {
 	Root             []byte
 	CodeHash         []byte
 	StorageKeyPrefix []byte
+}
+
+func (account Account) hasMigratedStorage(hash common.Hash) bool {
+	return len(account.StorageKeyPrefix) == common.AddressLength && crypto.Keccak256Hash(account.StorageKeyPrefix) != hash
 }
 
 // SlimAccount converts a state.Account content into a slim snapshot account

@@ -11,6 +11,7 @@ import (
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
 	cmath "github.com/PlatONnetwork/PlatON-Go/common/math"
+	"github.com/PlatONnetwork/PlatON-Go/core/snapshotdb"
 	"github.com/PlatONnetwork/PlatON-Go/core/state"
 	"github.com/PlatONnetwork/PlatON-Go/core/types"
 	"github.com/PlatONnetwork/PlatON-Go/core/vm"
@@ -74,6 +75,9 @@ func (exe *Executor) ExecuteTransactions(ctx *ParallelContext) error {
 
 		start = time.Now()
 		batchNo := 0
+		// Transfers are never creates, so the Hawking initcode surcharge does not
+		// apply. Pass the real fork flag so this preCheck cannot drift from StateTransition.
+		hawking := gov.HawkingActive(exe.chainConfig, ctx.header.Number, ctx.state)
 		for !ctx.IsTimeout() && txDag.HasNext() {
 			parallelTxIdxs := txDag.Next()
 
@@ -99,7 +103,7 @@ func (exe *Executor) ExecuteTransactions(ctx *ParallelContext) error {
 						}
 					}
 
-					intrinsicGas, err := IntrinsicGas(tx.Data(), tx.AccessList(), false, false)
+					intrinsicGas, err := IntrinsicGas(tx.Data(), tx.AccessList(), false, hawking)
 					if err != nil {
 						ctx.buildTransferFailedResult(originIdx, err, false)
 						continue
@@ -223,7 +227,7 @@ func (exe *Executor) executeParallelTx(ctx *ParallelContext, idx int, intrinsicG
 
 	fromObj := ctx.GetState().GetOrNewParallelStateObject(msg.From())
 	// preCheck
-	pauli := gov.Gte150VersionState(ctx.state)
+	pauli := gov.NewGov(snapshotdb.Instance()).Gte150VersionState(ctx.state)
 	if err := exe.preCheck(msg, fromObj, ctx.header.BaseFee, pauli); err != nil {
 		ctx.buildTransferFailedResult(idx, err, true)
 		return
@@ -289,6 +293,6 @@ func (exe *Executor) isContract(tx *types.Transaction, state *state.StateDB, ctx
 	if _, ok := ctx.tempContractCache[*address]; ok {
 		return true
 	}
-	isContract := vm.IsPrecompiledContract(*address, exe.chainConfig.Rules(ctx.header.Number), gov.Gte150VersionState(state)) || state.GetCodeSize(*address) > 0
+	isContract := vm.IsPrecompiledContract(*address, exe.chainConfig.Rules(ctx.header.Number), gov.NewGov(snapshotdb.Instance()).Gte150VersionState(state)) || state.GetCodeSize(*address) > 0
 	return isContract
 }

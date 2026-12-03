@@ -39,6 +39,8 @@ type Config struct {
 	// The actual implementation type of the wasm instance
 	// This option is used in the configuration or command line
 	WasmType WasmInsType
+	// Simulation uses separate, verified WASM modules for off-chain execution.
+	Simulation bool
 
 	// VM execution timeout duration (unit: ms)
 	VmTimeoutDuration uint64
@@ -92,9 +94,9 @@ func NewEVMInterpreter(evm *EVM) *EVMInterpreter {
 	var table *JumpTable
 	if evm.StateDB == nil {
 		table = &shanghaiInstructionSet
-	} else if evm.chainRules.IsDirac || gov.Gte160VersionState(evm.StateDB) {
+	} else if evm.chainRules.IsHawking || gov.NewGov(evm.SnapshotDB).Gte160VersionState(evm.StateDB) {
 		table = &shanghaiInstructionSet
-	} else if evm.chainRules.IsPauli || gov.Gte150VersionState(evm.StateDB) {
+	} else if evm.chainRules.IsPauli || gov.NewGov(evm.SnapshotDB).Gte150VersionState(evm.StateDB) {
 		table = &londonInstructionSet
 	} else {
 		table = &istanbulInstructionSet

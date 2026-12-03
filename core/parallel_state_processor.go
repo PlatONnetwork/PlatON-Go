@@ -5,6 +5,7 @@ import (
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
 	"github.com/PlatONnetwork/PlatON-Go/consensus"
+	"github.com/PlatONnetwork/PlatON-Go/core/snapshotdb"
 	"github.com/PlatONnetwork/PlatON-Go/core/state"
 	"github.com/PlatONnetwork/PlatON-Go/core/types"
 	"github.com/PlatONnetwork/PlatON-Go/core/vm"
@@ -28,10 +29,14 @@ func NewParallelStateProcessor(config *params.ChainConfig, bc *BlockChain, engin
 }
 
 func (p *ParallelStateProcessor) Process(block *types.Block, statedb *state.StateDB, cfg vm.Config) (types.Receipts, []*types.Log, uint64, error) {
+	header := block.Header()
+	if err := header.ValidateWithdrawals(block.Withdrawals()); err != nil {
+		return nil, nil, 0, err
+	}
+	statedb.StartAccountingAudit(block.NumberU64())
 	var (
 		receipts types.Receipts
 		usedGas  = new(uint64)
-		header   = block.Header()
 		allLogs  []*types.Log
 		gp       = new(GasPool).AddGas(block.GasLimit())
 	)
@@ -45,11 +50,14 @@ func (p *ParallelStateProcessor) Process(block *types.Block, statedb *state.Stat
 		}
 	}
 
+	if err := validateWithdrawalFork(header, block.Withdrawals(), p.config, statedb); err != nil {
+		return nil, nil, 0, err
+	}
 	// Iterate over and process the individual transactions
 	if len(block.Transactions()) > 0 {
 		start := time.Now()
 		tempContractCache := make(map[common.Address]struct{})
-		signer := types.MakeSigner(p.config, block.Number(), gov.Gte150VersionState(statedb))
+		signer := types.MakeSigner(p.config, block.Number(), gov.NewGov(snapshotdb.Instance()).Gte150VersionState(statedb))
 		ctx := NewParallelContext(statedb, header, block.Hash(), gp, false, signer, tempContractCache)
 		ctx.SetBlockGasUsedHolder(usedGas)
 		ctx.SetTxList(block.Transactions())
