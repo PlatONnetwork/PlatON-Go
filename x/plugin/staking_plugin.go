@@ -1272,6 +1272,10 @@ func (sk *StakingPlugin) WithdrewDelegation(state xcom.StateDB, blockHash common
 				log.Error("Failed to WithdrewDelegation on stakingPlugin: the candidate shares is no enough", "blockNumber",
 					blockNumber, "blockHash", blockHash.Hex(), "delAddr", delAddr, "nodeId", nodeId.String(), "stakingBlockNum",
 					stakingBlockNum, "can shares", can.Shares, "real withdrew delegate amount", realSub)
+				if !gov.HawkingActive(sk.chainConfig, blockNumber, state) {
+					// A legacy WASM caller recovers this panic at the outer frame.
+					panic("the candidate shares is no enough")
+				}
 				return nil, nil, nil, nil, nil, errCandidateSharesNotEnough
 			}
 
@@ -2337,6 +2341,10 @@ func (sk *StakingPlugin) randomOrderValidatorQueue(blockNumber uint64, parentHas
 
 // NotifyPunishedVerifiers
 func (sk *StakingPlugin) SlashCandidates(state xcom.StateDB, blockHash common.Hash, blockNumber uint64, queue ...*staking.SlashNodeItem) error {
+	return sk.slashCandidates(state, blockHash, blockNumber, false, queue...)
+}
+
+func (sk *StakingPlugin) slashCandidates(state xcom.StateDB, blockHash common.Hash, blockNumber uint64, automatic bool, queue ...*staking.SlashNodeItem) error {
 	// Nodes that need to be deleted from the candidate list
 	// Keep governance votes that have been voted
 	invalidNodeIdMap := make(map[enode.IDv0]struct{}, 0)
@@ -2344,7 +2352,7 @@ func (sk *StakingPlugin) SlashCandidates(state xcom.StateDB, blockHash common.Ha
 	invalidRemoveGovNodeIdMap := make(map[enode.IDv0]struct{}, 0)
 
 	for _, slashItem := range queue {
-		needRemove, err := sk.toSlash(state, blockNumber, blockHash, slashItem)
+		needRemove, err := sk.toSlash(state, blockNumber, blockHash, automatic, slashItem)
 		if nil != err {
 			return err
 		}
@@ -2373,7 +2381,7 @@ func (sk *StakingPlugin) SlashCandidates(state xcom.StateDB, blockHash common.Ha
 	return nil
 }
 
-func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHash common.Hash, slashItem *staking.SlashNodeItem) (bool, error) {
+func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHash common.Hash, automatic bool, slashItem *staking.SlashNodeItem) (bool, error) {
 	log.Debug("Call SlashCandidates: call toSlash", "blockNumber", blockNumber, "blockHash", blockHash.Hex(),
 		"nodeId", slashItem.NodeId.String(), "amount", slashItem.Amount, "slashType", slashItem.SlashType,
 		"benefitAddr", slashItem.BenefitAddr)
@@ -2411,8 +2419,16 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 
 	// Balance that can only be effective for Slash
 	total := new(big.Int).Add(can.Released, can.RestrictingPlan)
+	hawking := gov.HawkingActive(sk.chainConfig, new(big.Int).SetUint64(blockNumber), state)
+	skipAutomaticShortfall := hawking && automatic && slashItem.SlashType == staking.LowRatio
 
 	if slashItem.Amount != nil && total.Cmp(slashItem.Amount) < 0 {
+		if skipAutomaticShortfall {
+			log.Warn("Skipping automatic zero-production slashing because candidate stake is insufficient",
+				"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(),
+				"candidate total amount", total, "slashing amount", slashItem.Amount)
+			return false, nil
+		}
 		log.Error("Warned to SlashCandidates: the candidate total staking amount is not enough",
 			"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(),
 			"candidate total amount", total, "slashing amount", slashItem.Amount)
@@ -2422,10 +2438,15 @@ func (sk *StakingPlugin) toSlash(state xcom.StateDB, blockNumber uint64, blockHa
 	// After Hawking, reject a shortfall before deleting power or moving
 	// balances. A later error would otherwise leave SnapshotDB and StateDB
 	// half-updated. Before Hawking the check stays after the balance slash.
-	hawking := gov.HawkingActive(sk.chainConfig, new(big.Int).SetUint64(blockNumber), state)
 	willSlashBalance := !(can.IsLowRatio() && slashItem.SlashType.IsLowRatio())
 	sharesHaveBeenClean := can.IsInvalidLowRatioNotEnough() || can.IsInvalidLowRatioDel() || can.IsInvalidDuplicateSign() || can.IsInvalidWithdrew()
 	if hawking && willSlashBalance && !sharesHaveBeenClean && slashItem.Amount != nil && can.Shares.Cmp(slashItem.Amount) < 0 {
+		if skipAutomaticShortfall {
+			log.Warn("Skipping automatic zero-production slashing because candidate shares are insufficient",
+				"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(),
+				"candidate shares", can.Shares, "slash amount", slashItem.Amount)
+			return false, nil
+		}
 		log.Error("Failed to SlashCandidates: the candidate shares is no enough", "slashType", slashItem.SlashType,
 			"blockNumber", blockNumber, "blockHash", blockHash.Hex(), "nodeId", slashItem.NodeId.String(), "candidate shares",
 			can.Shares, "slash amount", slashItem.Amount)

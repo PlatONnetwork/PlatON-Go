@@ -1,13 +1,16 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"math/big"
 	"os"
 	"os/exec"
 	"testing"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	cvm "github.com/PlatONnetwork/PlatON-Go/common/vm"
 	"github.com/PlatONnetwork/PlatON-Go/consensus"
 	"github.com/PlatONnetwork/PlatON-Go/core/rawdb"
 	"github.com/PlatONnetwork/PlatON-Go/core/snapshotdb"
@@ -16,12 +19,18 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/core/types"
 	"github.com/PlatONnetwork/PlatON-Go/core/vm"
 	"github.com/PlatONnetwork/PlatON-Go/crypto"
+	"github.com/PlatONnetwork/PlatON-Go/p2p/enode"
 	"github.com/PlatONnetwork/PlatON-Go/params"
 	"github.com/PlatONnetwork/PlatON-Go/trie"
 	"github.com/PlatONnetwork/PlatON-Go/x/gov"
 	"github.com/PlatONnetwork/PlatON-Go/x/handler"
 	"github.com/PlatONnetwork/PlatON-Go/x/plugin"
+	"github.com/PlatONnetwork/PlatON-Go/x/staking"
+	"github.com/PlatONnetwork/wagon/wasm"
+	"github.com/PlatONnetwork/wagon/wasm/leb128"
+	"github.com/PlatONnetwork/wagon/wasm/operators"
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb/storage"
 )
 
 func TestHawkingMigratedStorageExecution(t *testing.T) {
@@ -97,6 +106,141 @@ func TestHawkingMigratedStorageExecution(t *testing.T) {
 	governanceState := open(migratedRoot, snaps)
 	require.NoError(t, governance.AddActiveVersion(params.FORKVERSION_1_6_0, 9, governanceState))
 	execute(governanceState, 9, value)
+}
+
+func TestHawkingDelegationShareShortfallFromWASM(t *testing.T) {
+	params.GetEc(params.DefaultMainNet)
+	const gasLimit = 400_000
+	const wasmGasLimit = 300_000
+	config := &params.ChainConfig{GenesisVersion: params.FORKVERSION_1_5_0}
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	forwarder := crypto.CreateAddress(sender, 0)
+	caller := crypto.CreateAddress(sender, 1)
+	nodeID, nodeAddr := enode.PublicKeyToIDv0(&key.PublicKey), crypto.PubkeyToNodeAddress(key.PublicKey)
+	amount := params.OperatingThreshold()
+	input := common.MustRlpEncode([][]byte{
+		common.MustRlpEncode(uint16(vm.TxWithdrewDelegation)),
+		common.MustRlpEncode(uint64(1)),
+		common.MustRlpEncode(nodeID),
+		common.MustRlpEncode(amount),
+	})
+	code := wasmDelegationCaller(t, input)
+	// The outer EVM contract forwards the transaction and logs the WASM call's status.
+	forwarderCode := []byte{
+		byte(vm.CALLDATASIZE), byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.CALLDATACOPY),
+		byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.CALLDATASIZE), byte(vm.PUSH1), 0,
+		byte(vm.CALLVALUE), byte(vm.PUSH20),
+	}
+	forwarderCode = append(forwarderCode, caller.Bytes()...)
+	forwarderCode = append(forwarderCode, byte(vm.PUSH4))
+	forwarderCode = binary.BigEndian.AppendUint32(forwarderCode, wasmGasLimit)
+	forwarderCode = append(forwarderCode,
+		byte(vm.CALL), byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.LOG0), byte(vm.STOP),
+	)
+	for _, test := range []struct {
+		name         string
+		height       uint64
+		version      uint32
+		wasmCallFlag int64
+	}{
+		{"before activation", 9, params.FORKVERSION_1_5_0, 0},
+		{"activation block", 10, params.FORKVERSION_1_6_0, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			snap, err := snapshotdb.OpenWithStorage(storage.NewMemStorage(), 0, 0, false)
+			require.NoError(t, err)
+			defer snap.Close()
+			_, err = gov.InitGenesisGovernParam(common.Hash{}, snap, config.GenesisVersion)
+			require.NoError(t, err)
+			number, hash := new(big.Int).SetUint64(test.height), common.Hash{1}
+			require.NoError(t, snap.NewBlock(number, common.Hash{}, hash))
+			stakingDB := staking.NewStakingDBWithDB(snap)
+			candidate := &staking.Candidate{
+				CandidateBase: &staking.CandidateBase{NodeId: nodeID, StakingBlockNum: 1},
+				// Model a persisted candidate whose shares cannot cover the refund.
+				CandidateMutable: &staking.CandidateMutable{
+					Shares: big.NewInt(1), DelegateTotalHes: new(big.Int).Set(amount), DelegateEpoch: 1,
+				},
+			}
+			require.NoError(t, stakingDB.SetCandidateStore(hash, nodeAddr, candidate))
+			require.NoError(t, stakingDB.SetCanPowerStore(hash, nodeAddr, candidate))
+			delegation := staking.NewDelegation()
+			delegation.DelegateEpoch = 1
+			delegation.ReleasedHes.Set(amount)
+			require.NoError(t, stakingDB.SetDelegateStore(hash, caller, nodeID, 1, delegation, true))
+
+			s, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+			require.NoError(t, err)
+			governance := gov.NewGovDB(snap)
+			require.NoError(t, governance.AddActiveVersion(config.GenesisVersion, 0, s))
+			if test.version != config.GenesisVersion {
+				require.NoError(t, governance.AddActiveVersion(test.version, test.height, s))
+			}
+			s.SetBalance(sender, big.NewInt(1))
+			s.SetBalance(cvm.StakingContractAddr, new(big.Int).Set(amount))
+			s.SetCode(forwarder, forwarderCode)
+			s.SetCode(caller, code)
+			tx := types.NewTransaction(0, forwarder, big.NewInt(1), gasLimit, new(big.Int), common.MustRlpEncode([][]byte{{1}}))
+			s.SetTxContext(tx.Hash(), 0)
+			msg := types.NewMessage(sender, &forwarder, 0, tx.Value(), tx.Gas(), tx.GasPrice(), tx.GasFeeCap(), tx.GasTipCap(), tx.Data(), nil, false)
+			ctx := vm.BlockContext{CanTransfer: CanTransfer, Transfer: Transfer, BlockNumber: number, BlockHash: hash, GasLimit: gasLimit, BaseFee: new(big.Int)}
+			evm := vm.NewEVM(ctx, vm.TxContext{}, snap, s, config, vm.Config{WasmType: vm.Wagon, NoBaseFee: true})
+			var usedGas uint64
+			receipt, err := applyTransaction(msg, config, nil, new(GasPool).AddGas(gasLimit), s, number, hash, tx, &usedGas, evm)
+			require.NoError(t, err)
+			require.Equal(t, uint64(types.ReceiptStatusSuccessful), receipt.Status)
+			require.Len(t, receipt.Logs, 1)
+			require.Equal(t, common.BigToHash(big.NewInt(test.wasmCallFlag)).Bytes(), receipt.Logs[0].Data)
+			require.Zero(t, s.GetBalance(caller).Cmp(big.NewInt(test.wasmCallFlag)))
+			require.Zero(t, s.GetBalance(forwarder).Cmp(big.NewInt(1-test.wasmCallFlag)))
+			require.Equal(t, amount, s.GetBalance(cvm.StakingContractAddr))
+			saved, err := stakingDB.GetDelegateStore(hash, caller, nodeID, 1)
+			require.NoError(t, err)
+			require.Equal(t, amount, saved.ReleasedHes)
+			if test.wasmCallFlag == 0 {
+				require.Greater(t, receipt.GasUsed, uint64(wasmGasLimit))
+			} else {
+				require.Less(t, receipt.GasUsed, uint64(wasmGasLimit))
+			}
+		})
+	}
+}
+
+// wasmDelegationCaller forwards a call and ignores the returned status.
+func wasmDelegationCaller(t *testing.T, input []byte) []byte {
+	t.Helper()
+	data := cvm.StakingContractAddr.Bytes()
+	gasOffset := int64(len(data))
+	data = binary.BigEndian.AppendUint64(data, 200_000)
+	inputOffset := int64(len(data))
+	data = append(data, input...)
+	var body bytes.Buffer
+	// platon_call(address, input, input length, value, value length, gas, gas length)
+	for _, arg := range []int64{0, inputOffset, int64(len(input)), 0, 0, gasOffset, 8} {
+		body.WriteByte(operators.I32Const)
+		_, err := leb128.WriteVarint64(&body, arg)
+		require.NoError(t, err)
+	}
+	body.Write([]byte{operators.Call, 0, operators.Drop})
+	i32 := wasm.ValueTypeI32
+	sections := []wasm.Section{
+		&wasm.SectionTypes{Entries: []wasm.FunctionSig{
+			{Form: wasm.TypeFunc, ParamTypes: []wasm.ValueType{i32, i32, i32, i32, i32, i32, i32}, ReturnTypes: []wasm.ValueType{i32}},
+			{Form: wasm.TypeFunc},
+		}},
+		&wasm.SectionImports{Entries: []wasm.ImportEntry{{ModuleName: "env", FieldName: "platon_call", Type: wasm.FuncImport{Type: 0}}}},
+		&wasm.SectionFunctions{Types: []uint32{1}},
+		&wasm.SectionMemories{Entries: []wasm.Memory{{Limits: wasm.ResizableLimits{Initial: 1}}}},
+		&wasm.SectionExports{Entries: map[string]wasm.ExportEntry{"invoke": {FieldStr: "invoke", Kind: wasm.ExternalFunction, Index: 1}}},
+		&wasm.SectionCode{Bodies: []wasm.FunctionBody{{Code: body.Bytes()}}},
+		&wasm.SectionData{Entries: []wasm.DataSegment{{Offset: []byte{operators.I32Const, 0, operators.End}, Data: data}}},
+	}
+	var module bytes.Buffer
+	require.NoError(t, wasm.EncodeModule(&module, &wasm.Module{Sections: sections}))
+	return module.Bytes()
 }
 
 func TestHawkingWithdrawalBody(t *testing.T) {

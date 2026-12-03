@@ -357,7 +357,7 @@ func validateCallFunc(input []byte) error {
 }
 
 func (engine *wagonEngine) makeModuleWithDeploy() (*exec.CompiledModule, int64, error) {
-	module, err := ReadWasmModule(engine.Contract().Code, true)
+	module, err := engine.compileChainModule(true)
 	if nil != err {
 		return nil, 0, err
 	}
@@ -392,7 +392,7 @@ func (engine *wagonEngine) makeModuleWithCall() (*exec.CompiledModule, int64, er
 			entry, err = compileSimulationWasm(engine.evm.Context.Ctx, code)
 		} else {
 			entry = new(lru.WasmModule)
-			entry.Module, err = ReadWasmModule(code, false)
+			entry.Module, err = engine.compileChainModule(false)
 		}
 		if err != nil {
 			return nil, 0, err
@@ -419,6 +419,19 @@ func (engine *wagonEngine) makeModuleWithCall() (*exec.CompiledModule, int64, er
 	}
 	engine.frameBytes = entry.FrameBytes
 	return mod, int64(invoke.Index), nil
+}
+
+func (engine *wagonEngine) compileChainModule(verify bool) (*exec.CompiledModule, error) {
+	code := engine.Contract().Code
+	if gov.HawkingActive(engine.evm.ChainConfig(), engine.evm.Context.BlockNumber, engine.evm.StateDB) {
+		if len(code) > params.MaxCodeSize {
+			return nil, ErrMaxCodeSizeExceeded
+		}
+		if err := checkWasmModuleResources(context.Background(), code); err != nil {
+			return nil, err
+		}
+	}
+	return ReadWasmModule(code, verify)
 }
 
 func (engine *wagonEngine) isReadOnly() bool {

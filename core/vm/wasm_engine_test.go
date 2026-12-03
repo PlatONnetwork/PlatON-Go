@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"bytes"
 	"context"
 	"hash/fnv"
 	"math/big"
@@ -17,6 +18,8 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/core/lru"
 	"github.com/PlatONnetwork/PlatON-Go/crypto"
 	"github.com/PlatONnetwork/PlatON-Go/params"
+	"github.com/PlatONnetwork/PlatON-Go/x/gov"
+	"github.com/PlatONnetwork/wagon/wasm"
 )
 
 func TestWasmRun(t *testing.T) {
@@ -193,6 +196,53 @@ func TestWasmRun(t *testing.T) {
 	ret, err = badEngine3.Run(nil, false)
 	assert.NotNil(t, err)
 	assert.Nil(t, ret)
+}
+
+func TestWasmChainModuleMemoryLimitAtHawking(t *testing.T) {
+	encodeModule := func(pages uint32) []byte {
+		t.Helper()
+		var code bytes.Buffer
+		sections := []wasm.Section{
+			&wasm.SectionTypes{Entries: []wasm.FunctionSig{{Form: wasm.TypeFunc}}},
+			&wasm.SectionFunctions{Types: []uint32{0}},
+			&wasm.SectionMemories{Entries: []wasm.Memory{{Limits: wasm.ResizableLimits{Initial: pages}}}},
+			&wasm.SectionExports{Entries: map[string]wasm.ExportEntry{callEntryName: {FieldStr: callEntryName, Kind: wasm.ExternalFunction}}},
+			&wasm.SectionCode{Bodies: []wasm.FunctionBody{{}}},
+		}
+		require.NoError(t, wasm.EncodeModule(&code, &wasm.Module{Sections: sections}))
+		return code.Bytes()
+	}
+	// One extra page is enough to check the rule without a large allocation.
+	oversized := encodeModule(memoryLimit/(64*1024) + 1)
+	statedb := mock.NewMockStateDB()
+	governance := gov.NewGovDB(nil)
+	require.NoError(t, governance.AddActiveVersion(params.FORKVERSION_1_5_0, 0, statedb))
+	engine := &wagonEngine{
+		evm: &EVM{
+			Context:     BlockContext{BlockNumber: big.NewInt(9)},
+			StateDB:     statedb,
+			chainConfig: &params.ChainConfig{GenesisVersion: params.FORKVERSION_1_5_0},
+		},
+		contract: &Contract{Code: oversized, CodeAddr: &common.Address{0x9f}},
+	}
+	for _, deploy := range []bool{false, true} {
+		_, _, err := engine.MakeModule(deploy)
+		require.NoError(t, err)
+	}
+	engine.evm.Context.BlockNumber.SetInt64(10)
+	require.NoError(t, governance.AddActiveVersion(params.FORKVERSION_1_6_0, 10, statedb))
+	for _, deploy := range []bool{false, true} {
+		_, _, err := engine.MakeModule(deploy)
+		require.ErrorContains(t, err, "WASM initial memory exceeds")
+	}
+	cache, key := engine.moduleCacheKey()
+	require.False(t, cache.Contains(key))
+
+	engine.contract.Code = encodeModule(1)
+	for _, deploy := range []bool{false, true} {
+		_, _, err := engine.MakeModule(deploy)
+		require.NoError(t, err)
+	}
 }
 
 func TestWasmSimulationCacheAndCancellation(t *testing.T) {

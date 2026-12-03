@@ -177,7 +177,7 @@ func (sp *SlashingPlugin) BeginBlock(blockHash common.Hash, header *types.Header
 			// it means that there is no block,
 			// then the penalty is directly
 			if len(slashQueue) != 0 {
-				if err := sp.stk.SlashCandidates(state, blockHash, header.Number.Uint64(), slashQueue...); nil != err {
+				if err := sp.stk.slashCandidates(state, blockHash, header.Number.Uint64(), true, slashQueue...); nil != err {
 					log.Error("Failed to BeginBlock, call SlashCandidates is failed", "blockNumber", header.Number.Uint64(), "blockHash", blockHash.TerminalString(), "err", err)
 					return err
 				}
