@@ -32,6 +32,7 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/params"
 	"github.com/PlatONnetwork/PlatON-Go/x/gov"
 	"github.com/PlatONnetwork/PlatON-Go/x/restricting"
+	"github.com/PlatONnetwork/PlatON-Go/x/xcom"
 	"github.com/PlatONnetwork/PlatON-Go/x/xutil"
 )
 
@@ -706,4 +707,119 @@ func TestRestrictingGetRestrictingInfo(t *testing.T) {
 		t.Error(err)
 	}
 	assert.Equal(t, res.Balance.ToInt(), big.NewInt(6e18))
+}
+
+// setupRestrictingDebt leaves 2 LAT fully staked with epoch 1 matured:
+// Cache 2, Advance 2, NeedRelease 2, no future plan.
+func setupRestrictingDebt(t *testing.T) (*RestrictingPlugin, xcom.StateDB, common.Address, common.Address) {
+	t.Helper()
+	params.GetEc(params.DefaultTestNet)
+	sdb := snapshotdb.Instance()
+	t.Cleanup(func() { sdb.Clear() })
+	key := gov.KeyParamValue(gov.ModuleRestricting, gov.KeyRestrictingMinimumAmount)
+	value := common.MustRlpEncode(&gov.ParamValue{Value: new(big.Int).SetInt64(0).String()})
+	if err := sdb.PutBaseDB(key, value); err != nil {
+		t.Fatal(err)
+	}
+	mockDB := buildStateDB(t)
+	plugin := &RestrictingPlugin{log: log.Root(), db: sdb}
+	from, to := addrArr[0], addrArr[1]
+	mockDB.AddBalance(from, big.NewInt(9e18))
+	plans := []restricting.RestrictingPlan{{Epoch: 1, Amount: big.NewInt(2e18)}}
+	if err := plugin.AddRestrictingRecord(from, to, xutil.CalcBlocksEachEpoch()-10, common.ZeroHash, plans, mockDB, RestrictingTxHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := plugin.AdvanceLockedFunds(to, big.NewInt(2e18), mockDB); err != nil {
+		t.Fatal(err)
+	}
+	if err := plugin.releaseRestricting(1, mockDB); err != nil {
+		t.Fatal(err)
+	}
+	return plugin, mockDB, from, to
+}
+
+func TestAddRestrictingRecord_KeepsPlanAfterDebtPayment(t *testing.T) {
+	plugin, mockDB, from, to := setupRestrictingDebt(t)
+
+	if err := plugin.AddRestrictingRecord(from, to, xutil.CalcBlocksEachEpoch()+10, common.ZeroHash,
+		[]restricting.RestrictingPlan{{Epoch: 1, Amount: big.NewInt(1e18)}}, mockDB, RestrictingTxHash); err != nil {
+		t.Fatal(err)
+	}
+	_, info, err := plugin.mustGetRestrictingInfoByDecode(mockDB, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.NeedRelease.Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("NeedRelease = %s, want 1e18", info.NeedRelease)
+	}
+	if info.CachePlanAmount.Cmp(big.NewInt(2e18)) != 0 {
+		t.Fatalf("Cache = %s, want 2e18", info.CachePlanAmount)
+	}
+	if len(info.ReleaseList) != 1 {
+		t.Fatalf("new plan must stay on the schedule, list %v", info.ReleaseList)
+	}
+	_, amount := plugin.getReleaseAmount(mockDB, info.ReleaseList[0], to)
+	if amount.Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("scheduled amount = %s, want 1e18", amount)
+	}
+	scheduled := new(big.Int).Set(amount)
+	if got := new(big.Int).Add(info.NeedRelease, scheduled); got.Cmp(info.CachePlanAmount) != 0 {
+		t.Fatalf("NeedRelease+plans = %s, cache = %s", got, info.CachePlanAmount)
+	}
+}
+
+func TestReturnLockFunds_KeepsNewPlanMaturity(t *testing.T) {
+	plugin, mockDB, from, to := setupRestrictingDebt(t)
+	if err := plugin.AddRestrictingRecord(from, to, xutil.CalcBlocksEachEpoch()+10, common.ZeroHash,
+		[]restricting.RestrictingPlan{{Epoch: 1, Amount: big.NewInt(1e18)}}, mockDB, RestrictingTxHash); err != nil {
+		t.Fatal(err)
+	}
+	before := new(big.Int).Set(mockDB.GetBalance(to))
+	if err := plugin.ReturnLockFunds(to, big.NewInt(2e18), mockDB); err != nil {
+		t.Fatal(err)
+	}
+	got := new(big.Int).Sub(mockDB.GetBalance(to), before)
+	if got.Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("unstake paid %s, want the remaining 1e18 debt only", got)
+	}
+	_, info, err := plugin.mustGetRestrictingInfoByDecode(mockDB, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.CachePlanAmount.Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("cache = %s, want 1e18 still locked", info.CachePlanAmount)
+	}
+	if len(info.ReleaseList) != 1 {
+		t.Fatalf("new maturity was dropped, list %v", info.ReleaseList)
+	}
+	if bal := mockDB.GetBalance(vm.RestrictingContractAddr); bal.Cmp(big.NewInt(1e18)) != 0 {
+		t.Fatalf("restricting contract holds %s, want 1e18", bal)
+	}
+}
+
+func TestAddRestrictingRecord_SchedulesFullDeposit(t *testing.T) {
+	plugin, mockDB, from, to := setupRestrictingDebt(t)
+	mockDB.AddBalance(from, big.NewInt(3e18))
+
+	if err := plugin.AddRestrictingRecord(from, to, xutil.CalcBlocksEachEpoch()+10, common.ZeroHash,
+		[]restricting.RestrictingPlan{{Epoch: 1, Amount: big.NewInt(3e18)}}, mockDB, RestrictingTxHash); err != nil {
+		t.Fatal(err)
+	}
+	_, info, err := plugin.mustGetRestrictingInfoByDecode(mockDB, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.NeedRelease.Sign() != 0 {
+		t.Fatalf("NeedRelease = %s, want 0", info.NeedRelease)
+	}
+	if info.CachePlanAmount.Cmp(big.NewInt(3e18)) != 0 {
+		t.Fatalf("Cache = %s, want 3e18", info.CachePlanAmount)
+	}
+	if len(info.ReleaseList) != 1 {
+		t.Fatalf("full deposit must be scheduled, list %v", info.ReleaseList)
+	}
+	_, amount := plugin.getReleaseAmount(mockDB, info.ReleaseList[0], to)
+	if amount.Cmp(big.NewInt(3e18)) != 0 {
+		t.Fatalf("scheduled amount = %s, want 3e18", amount)
+	}
 }

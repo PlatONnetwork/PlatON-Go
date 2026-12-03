@@ -29,13 +29,16 @@ import (
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
 	"github.com/PlatONnetwork/PlatON-Go/core/rawdb"
+	"github.com/PlatONnetwork/PlatON-Go/core/state"
 	"github.com/PlatONnetwork/PlatON-Go/core/state/snapshot"
 	"github.com/PlatONnetwork/PlatON-Go/core/types"
 	"github.com/PlatONnetwork/PlatON-Go/crypto"
 	"github.com/PlatONnetwork/PlatON-Go/ethdb"
+	"github.com/PlatONnetwork/PlatON-Go/ethdb/leveldb"
 	"github.com/PlatONnetwork/PlatON-Go/log"
 	"github.com/PlatONnetwork/PlatON-Go/rlp"
 	"github.com/PlatONnetwork/PlatON-Go/trie"
+	"github.com/PlatONnetwork/PlatON-Go/x/gov"
 )
 
 const (
@@ -199,8 +202,10 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 	// Pruning is done, now drop the "useless" layers from the snapshot.
 	// Firstly, flushing the target layer into the disk. After that all
 	// diff layers below the target will all be merged into the disk.
-	if err := snaptree.Cap(root, 0); err != nil {
-		return err
+	if snaptree.DiskRoot() != root {
+		if err := snaptree.Cap(root, 0); err != nil {
+			return err
+		}
 	}
 	// Secondly, flushing the snapshot journal into the disk. All diff
 	// layers upon are dropped silently. Eventually the entire snapshot
@@ -267,14 +272,17 @@ func (p *Pruner) Prune(root common.Hash) error {
 	// In theory there are 128 difflayers + 1 disk layer present,
 	// so 128 diff layers are expected to be returned.
 	var layers = p.snaptree.Snapshots(p.chainHeader.Root, snapshot.CapLayers, true)
-	if len(layers) != snapshot.CapLayers {
+	if len(layers) == 0 && p.snaptree.DiskRoot() == p.chainHeader.Root {
+		// A retry may start with the target already on disk after storage repair.
+		root = p.chainHeader.Root
+	} else if len(layers) != snapshot.CapLayers {
 		// Reject if the accumulated diff layers are less than 128. It
 		// means in most of normal cases, there is no associated state
 		// with bottom-most diff layer.
 		return fmt.Errorf("snapshot not old enough yet: need %d more blocks", snapshot.CapLayers-len(layers))
+	} else {
+		root = layers[0].Root()
 	}
-	// Use the top-most diff layer as the target
-	root = layers[0].Root()
 
 	// Ensure the root is really present. The weak assumption
 	// is the presence of root can indicate the presence of the
@@ -284,12 +292,6 @@ func (p *Pruner) Prune(root common.Hash) error {
 		return fmt.Errorf("could not find the trie node corresponding to root:%s", root)
 	}
 	log.Info("Selecting current head difflayer as the pruning target", "root", root, "height", p.chainHeader.Number.Uint64())
-
-	// Before start the pruning, delete the clean trie cache first.
-	// It's necessary otherwise in the next restart we will hit the
-	// deleted state root in the "clean cache" so that the incomplete
-	// state is picked for usage.
-	deleteCleanTrieCache(p.config.Cachedir)
 
 	// All the state roots of the middle layer should be forcibly pruned,
 	// otherwise the dangling state will be left.
@@ -302,17 +304,31 @@ func (p *Pruner) Prune(root common.Hash) error {
 	}
 	log.Info("MiddleRoots should be empty", "middleRoots", len(middleRoots))
 
+	// Keep all genesis state entries when pruning.
+	if err := extractGenesis(p.db, p.stateBloom); err != nil {
+		return err
+	}
 	// Traverse the target state, re-construct the whole state trie and
 	// commit to the given bloom filter.
 	start := time.Now()
 	if err := snapshot.GenerateTrie(p.snaptree, root, p.db, p.stateBloom); err != nil {
-		return err
+		if !errors.Is(err, snapshot.ErrSnapshotStoragePending) && !errors.Is(err, snapshot.ErrMigratedStorageMismatch) {
+			return err
+		}
+		statedb, openErr := state.New(root, state.NewDatabase(p.db), nil)
+		if openErr != nil {
+			return openErr
+		}
+		config := rawdb.ReadChainConfig(p.db, rawdb.ReadCanonicalHash(p.db, 0))
+		if !gov.HawkingActive(config, p.chainHeader.Number, statedb) {
+			return err
+		}
+		if err := p.repairMigratedStorage(root); err != nil {
+			return err
+		}
 	}
-	// Traverse the genesis, put all genesis state entries into the
-	// bloom filter too.
-	if err := extractGenesis(p.db, p.stateBloom); err != nil {
-		return err
-	}
+	// Ensure deleted trie nodes cannot be picked from the clean cache on restart.
+	deleteCleanTrieCache(p.config.Cachedir)
 	filterName := bloomFilterName(p.config.Datadir, root)
 
 	log.Info("Writing state bloom to disk", "name", filterName)
@@ -321,6 +337,20 @@ func (p *Pruner) Prune(root common.Hash) error {
 	}
 	log.Info("State bloom filter committed", "name", filterName)
 	return prune(p.snaptree, root, p.db, p.stateBloom, filterName, middleRoots, start)
+}
+
+func (p *Pruner) repairMigratedStorage(root common.Hash) error {
+	path, err := os.MkdirTemp(p.config.Datadir, "snapshot-repair-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(path)
+	staging, err := leveldb.New(path, 16, 16, "snapshot/repair", false)
+	if err != nil {
+		return err
+	}
+	defer staging.Close()
+	return p.snaptree.RepairMigratedStorage(root, staging, p.stateBloom)
 }
 
 // RecoverPruning will resume the pruning procedure during the system restart.

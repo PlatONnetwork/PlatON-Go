@@ -48,6 +48,7 @@ var (
 	ErrReturnStackExceeded     = errors.New("return stack limit reached")
 	ErrNoCompatibleInterpreter = errors.New("no compatible interpreter")
 	ErrAbort                   = errors.New("vm exec abort")
+	ErrWASMSimulationLimit     = errors.New("WASM simulation resource limit exceeded")
 	ErrExecBadContract         = errors.New("exec bad contract")
 	ErrUnderPrice              = errors.New("gas price is lower than minimum")
 )

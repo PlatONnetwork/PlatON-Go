@@ -986,8 +986,6 @@ func (api *API) traceTx(ctx context.Context, message core.Message, txctx *Contex
 			return nil, err
 		}
 	}
-	vmenv := vm.NewEVM(vmctx, txContext, archiveDB, statedb, api.backend.ChainConfig(), vm.Config{Debug: true, Tracer: tracer, NoBaseFee: true})
-
 	// Define a meaningful timeout of a single transaction trace
 	if config.Timeout != nil {
 		if timeout, err = time.ParseDuration(*config.Timeout); err != nil {
@@ -995,15 +993,16 @@ func (api *API) traceTx(ctx context.Context, message core.Message, txctx *Contex
 		}
 	}
 	deadlineCtx, cancel := context.WithTimeout(ctx, timeout)
-	go func() {
-		<-deadlineCtx.Done()
+	defer cancel()
+	vmctx.Ctx = deadlineCtx
+	vmenv := vm.NewEVM(vmctx, txContext, archiveDB, statedb, api.backend.ChainConfig(), vm.Config{Debug: true, Tracer: tracer, NoBaseFee: true, Simulation: true})
+	stop := context.AfterFunc(deadlineCtx, func() {
 		if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
 			tracer.Stop(errors.New("execution timeout"))
-			// Stop evm execution. Note cancellation is not necessarily immediate.
-			vmenv.Cancel()
 		}
-	}()
-	defer cancel()
+		vmenv.Cancel()
+	})
+	defer stop()
 
 	// Call SetTxContext to clear out the statedb access list
 	statedb.SetTxContext(txctx.TxHash, txctx.TxIndex)

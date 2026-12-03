@@ -4,14 +4,20 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"runtime"
+	"sync/atomic"
 
 	"github.com/PlatONnetwork/wagon/exec"
+	"github.com/PlatONnetwork/wagon/wasm"
 	"github.com/pkg/errors"
 
+	"github.com/PlatONnetwork/PlatON-Go/common"
 	"github.com/PlatONnetwork/PlatON-Go/core/lru"
+	"github.com/PlatONnetwork/PlatON-Go/crypto"
 	"github.com/PlatONnetwork/PlatON-Go/log"
 	"github.com/PlatONnetwork/PlatON-Go/params"
 	"github.com/PlatONnetwork/PlatON-Go/rlp"
+	"github.com/PlatONnetwork/PlatON-Go/x/gov"
 )
 
 const (
@@ -21,9 +27,66 @@ const (
 const memoryLimit = 16 * 1024 * 1024
 
 const (
-	verifyModule   = true
-	unVerifyModule = false
+	simulationWasmDepthLimit = 8
+	simulationWasmStackLimit = 512 // Go stack frames, including Wagon's internal WASM calls.
+	simulationWasmAllocLimit = 8 * memoryLimit
 )
+
+var simulationWasmExecutions = make(chan struct{}, 4)
+
+type wasmSimulationBudget struct {
+	remaining atomic.Uint64
+	exceeded  atomic.Bool
+}
+
+type wasmSimulationBudgetKey struct{}
+
+// WithWasmSimulationBudget shares the allocation allowance across the executions
+// performed by one RPC, including gas estimation and access list retries.
+func WithWasmSimulationBudget(ctx context.Context) context.Context {
+	if ctx.Value(wasmSimulationBudgetKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, wasmSimulationBudgetKey{}, newWasmSimulationBudget())
+}
+
+func newWasmSimulationBudget() *wasmSimulationBudget {
+	budget := new(wasmSimulationBudget)
+	budget.remaining.Store(simulationWasmAllocLimit)
+	return budget
+}
+
+func (budget *wasmSimulationBudget) charge(bytes uint64) {
+	if budget.exceeded.Load() {
+		panic(ErrWASMSimulationLimit)
+	}
+	for {
+		remaining := budget.remaining.Load()
+		if bytes > remaining {
+			budget.exceeded.Store(true)
+			budget.remaining.Store(0)
+			panic(ErrWASMSimulationLimit)
+		}
+		if budget.remaining.CompareAndSwap(remaining, remaining-bytes) {
+			return
+		}
+	}
+}
+
+type wasmSimulation struct {
+	budget  *wasmSimulationBudget
+	depth   int
+	callers [simulationWasmStackLimit]uintptr
+}
+
+// WasmSimulationError reports an exhausted allocation budget even when an
+// enclosing contract handles the failure of its WASM subcall.
+func (evm *EVM) WasmSimulationError() error {
+	if evm.wasmSimulation != nil && evm.wasmSimulation.budget.exceeded.Load() {
+		return ErrWASMSimulationLimit
+	}
+	return nil
+}
 
 type wagonEngineCreator struct {
 }
@@ -42,11 +105,12 @@ type wasmEngine interface {
 }
 
 type wagonEngine struct {
-	evm      *EVM
-	config   Config
-	gasTable params.GasTable
-	vm       *exec.CompileVM
-	contract *Contract
+	evm        *EVM
+	config     Config
+	gasTable   params.GasTable
+	vm         *exec.CompileVM
+	contract   *Contract
+	frameBytes uint64
 }
 
 func (engine *wagonEngine) EVM() *EVM {
@@ -66,6 +130,17 @@ func (engine *wagonEngine) Contract() *Contract {
 }
 
 func (engine *wagonEngine) Run(input []byte, readOnly bool) ([]byte, error) {
+	ctx := engine.evm.Context.Ctx
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ErrAbort
+	}
+	if engine.config.Simulation {
+		end, err := engine.beginSimulation(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer end()
+	}
 	if engine.Contract().DeployContract { // deploy contract
 		contractCode, calldata, err := disassemblyDeployCode(engine.Contract().Code)
 		if nil != err {
@@ -90,23 +165,24 @@ func (engine *wagonEngine) Run(input []byte, readOnly bool) ([]byte, error) {
 	if nil != moduleErr {
 		return nil, moduleErr
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ErrAbort
+	}
 	if err := engine.prepare(module, input); nil != err {
 		return nil, err
 	}
+	defer engine.vm.Close()
 
 	if readOnly && !engine.isReadOnly() {
 		engine.setReadOnly(true)
 		defer func() { engine.setReadOnly(false) }()
 	}
 
-	go func(ctx context.Context) {
-		<-ctx.Done()
-		// shutdown vm, change the vm.abort mark
-		engine.vm.Close()
-	}(engine.evm.Context.Ctx)
-
 	//exec vm
 	ret, err := engine.exec(entryIndex)
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ErrAbort
+	}
 	if engine.Contract().DeployContract {
 		return engine.Contract().Code, err
 	}
@@ -114,7 +190,46 @@ func (engine *wagonEngine) Run(input []byte, readOnly bool) ([]byte, error) {
 	return ret, err
 }
 
+func (engine *wagonEngine) beginSimulation(ctx context.Context) (func(), error) {
+	evm := engine.evm
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if evm.wasmSimulation == nil {
+		budget, ok := ctx.Value(wasmSimulationBudgetKey{}).(*wasmSimulationBudget)
+		if !ok {
+			budget = newWasmSimulationBudget()
+		}
+		evm.wasmSimulation = &wasmSimulation{budget: budget}
+	}
+	sim := evm.wasmSimulation
+	if err := evm.WasmSimulationError(); err != nil {
+		return nil, err
+	}
+	if sim.depth == 0 {
+		select {
+		case simulationWasmExecutions <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ErrAbort
+		}
+	}
+	if sim.depth >= simulationWasmDepthLimit {
+		return nil, ErrWASMSimulationLimit
+	}
+	sim.depth++
+	return func() {
+		sim.depth--
+		if sim.depth == 0 {
+			<-simulationWasmExecutions
+		}
+	}, nil
+}
+
 func (engine *wagonEngine) prepare(module *exec.CompiledModule, input []byte) error {
+	sim := engine.evm.wasmSimulation
+	if sim != nil {
+		sim.budget.charge(engine.frameBytes)
+	}
 	vm, err := exec.NewVMWithCompiled(module, memoryLimit)
 	if nil != err {
 		return err
@@ -130,7 +245,24 @@ func (engine *wagonEngine) prepare(module *exec.CompiledModule, input []byte) er
 		Log:      NewWasmLogger(engine.config, log.WasmRoot()),
 	}
 	vm.SetHostCtx(ctx)
+	var done <-chan struct{}
+	if request := engine.evm.Context.Ctx; request != nil {
+		done = request.Done()
+	}
 	vm.SetUseGas(func(b byte) {
+		// The gas hook runs on the execution goroutine. Closing the VM while
+		// it executes would return live linear memory to the shared pool.
+		select {
+		case <-done:
+			panic(ErrAbort)
+		default:
+		}
+		if sim != nil && (b == Call || b == CallIndirect) {
+			sim.budget.charge(engine.frameBytes)
+			if runtime.Callers(0, sim.callers[:]) == len(sim.callers) {
+				panic(ErrWASMSimulationLimit)
+			}
+		}
 		gas := WasmGasCostTable[b]
 		if !ctx.contract.UseGas(gas) {
 			panic(ErrOutOfGas)
@@ -169,11 +301,20 @@ func (engine *wagonEngine) exec(index int64) (ret []byte, err error) {
 }
 
 func (engine *wagonEngine) MakeModule(deploy bool) (*exec.CompiledModule, int64, error) {
-	if !deploy {
-		return engine.makeModuleWithCall()
-	} else {
+	if deploy && !engine.config.Simulation {
 		return engine.makeModuleWithDeploy()
 	}
+	return engine.makeModuleWithCall()
+}
+
+func (engine *wagonEngine) moduleCacheKey() (*lru.WasmLDBCache, common.Hash) {
+	if engine.config.Simulation {
+		return lru.SimulationWasmCache(), crypto.Keccak256Hash(engine.contract.Code)
+	}
+	if gov.HawkingActive(engine.evm.ChainConfig(), engine.evm.Context.BlockNumber, engine.evm.StateDB) {
+		return lru.WasmCache(), crypto.Keccak256Hash(engine.contract.Code)
+	}
+	return lru.LegacyWasmCache(), common.BytesToHash(engine.contract.CodeAddr[:])
 }
 
 func validateFunc(input []byte, deploy bool) error {
@@ -216,8 +357,7 @@ func validateCallFunc(input []byte) error {
 }
 
 func (engine *wagonEngine) makeModuleWithDeploy() (*exec.CompiledModule, int64, error) {
-	cache := &lru.WasmModule{}
-	module, err := ReadWasmModule(engine.Contract().Code, verifyModule)
+	module, err := engine.compileChainModule(true)
 	if nil != err {
 		return nil, 0, err
 	}
@@ -234,33 +374,64 @@ func (engine *wagonEngine) makeModuleWithDeploy() (*exec.CompiledModule, int64, 
 		return nil, 0, errors.New("function sig error")
 	}
 
-	cache.Module = module
-	lru.WasmCache().Add(*(engine.Contract().CodeAddr), cache)
+	cache, key := engine.moduleCacheKey()
+	cache.Add(key, &lru.WasmModule{Module: module})
 	return module, index, nil
 }
 
 func (engine *wagonEngine) makeModuleWithCall() (*exec.CompiledModule, int64, error) {
-	// load module
-	cache, ok := lru.WasmCache().Get(*(engine.Contract().CodeAddr))
-	if !ok || (ok && nil == cache.Module) {
-		cache = &lru.WasmModule{}
-
-		module, err := ReadWasmModule(engine.Contract().Code, unVerifyModule)
-		if nil != err {
+	code := engine.Contract().Code
+	if engine.config.Simulation && len(code) > params.MaxCodeSize {
+		return nil, 0, ErrMaxCodeSizeExceeded
+	}
+	cache, key := engine.moduleCacheKey()
+	entry, cached := cache.Get(key)
+	if !cached {
+		var err error
+		if engine.config.Simulation {
+			entry, err = compileSimulationWasm(engine.evm.Context.Ctx, code)
+		} else {
+			entry = new(lru.WasmModule)
+			entry.Module, err = engine.compileChainModule(false)
+		}
+		if err != nil {
 			return nil, 0, err
 		}
-
-		cache.Module = module
-		lru.WasmCache().Add(*(engine.Contract().CodeAddr), cache)
 	}
 
-	mod := cache.Module
-	entry, ok := mod.RawModule.Export.Entries[callEntryName]
+	mod := entry.Module
+	if mod.RawModule.Export == nil {
+		return nil, 0, errors.New("missing WASM invoke export")
+	}
+	invoke, ok := mod.RawModule.Export.Entries[callEntryName]
 	if !ok {
 		return nil, 0, errors.New("The contract hadn't invoke fn")
 	}
-	index := int64(entry.Index)
-	return mod, index, nil
+	if engine.config.Simulation && !cached {
+		fn := mod.RawModule.GetFunction(int(invoke.Index))
+		if invoke.Kind != wasm.ExternalFunction || fn == nil || fn.IsHost() ||
+			len(fn.Sig.ParamTypes) != 0 || len(fn.Sig.ReturnTypes) != 0 {
+			return nil, 0, errors.New("invalid WASM invoke export")
+		}
+	}
+	if !cached {
+		cache.Add(key, entry)
+	}
+	engine.frameBytes = entry.FrameBytes
+	return mod, int64(invoke.Index), nil
+}
+
+func (engine *wagonEngine) compileChainModule(verify bool) (*exec.CompiledModule, error) {
+	code := engine.Contract().Code
+	if gov.HawkingActive(engine.evm.ChainConfig(), engine.evm.Context.BlockNumber, engine.evm.StateDB) {
+		if len(code) > params.MaxCodeSize {
+			return nil, ErrMaxCodeSizeExceeded
+		}
+		if err := checkWasmModuleResources(context.Background(), code); err != nil {
+			return nil, err
+		}
+	}
+	return ReadWasmModule(code, verify)
 }
 
 func (engine *wagonEngine) isReadOnly() bool {

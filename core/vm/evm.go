@@ -55,6 +55,19 @@ type (
 
 // run runs the given contract and takes care of running precompiles with a fallback to the byte code interpreter.
 func run(evm *EVM, contract *Contract, input []byte, readOnly bool) ([]byte, error) {
+	// CALL from a STATICCALL frame passes readOnly=false into Call. The parent
+	// interpreter still has the static flag; after Hawking child precompiles and
+	// WASM must see it. Before Hawking a nested WASM frame stays writable.
+	if !readOnly {
+		var inherited bool
+		switch in := evm.interpreter.(type) {
+		case *EVMInterpreter:
+			inherited = in.readOnly
+		case *WASMInterpreter:
+			inherited = in.readOnly
+		}
+		readOnly = inherited && (evm.chainRules.IsHawking || gov.NewGov(evm.SnapshotDB).Gte160VersionState(evm.StateDB))
+	}
 	if contract.CodeAddr != nil {
 		gov := gov.NewGov(evm.SnapshotDB)
 		precompiles := PrecompiledContractsByzantium
@@ -76,6 +89,22 @@ func run(evm *EVM, contract *Contract, input []byte, readOnly bool) ([]byte, err
 		}
 
 		if p := platONPrecompiledContracts[*contract.CodeAddr]; p != nil {
+			hawking := evm.chainRules.IsHawking || gov.Gte160VersionState(evm.StateDB)
+			// After Hawking (1.6.0): stateful PlatON system contracts authorize
+			// mutations via Contract.CallerAddress. Reject DELEGATECALL/CALLCODE
+			// deputy frames (Address != CodeAddr), and in read-only frames allow
+			// only query methods, so confused-deputy theft and read-only writes
+			// are closed while view wrappers keep working.
+			// Pre-Hawking execution is unchanged for historical replay.
+			if hawking {
+				switch p.(type) {
+				case *StakingContract, *RestrictingContract, *SlashingContract, *GovContract, *DelegateRewardContract, *validatorInnerContract:
+					if *contract.CodeAddr != contract.Address() || (readOnly && !isPlatONQuery(p, input)) {
+						return nil, ErrWriteProtection
+					}
+				}
+			}
+
 			switch p.(type) {
 			case *vrf:
 				return RunPrecompiledContract(&vrf{Evm: evm}, input, contract)
@@ -224,7 +253,8 @@ type EVM struct {
 	// callGasTemp holds the gas available for the current call. This is needed because the
 	// available gas is calculated in gasCall* according to the 63/64 rule and later
 	// applied in opCall*.
-	callGasTemp uint64
+	callGasTemp    uint64
+	wasmSimulation *wasmSimulation
 }
 
 // NewEVM returns a new EVM. The returned EVM is not thread safe and should
@@ -252,6 +282,7 @@ func NewEVM(blockCtx BlockContext, txCtx TxContext, snapshotDB snapshotdb.DB, st
 func (evm *EVM) Reset(txCtx TxContext, statedb StateDB) {
 	evm.TxContext = txCtx
 	evm.StateDB = statedb
+	evm.wasmSimulation = nil
 }
 
 func (evm *EVM) RevertToDBSnapshot(snapshotDBID, stateDBID int) {

@@ -222,16 +222,29 @@ func New(sysConfig *params.CbftConfig, optConfig *ctypes.OptionsConfig, eventMux
 }
 
 // Start starts consensus engine.
-func (cbft *Cbft) Start(chain consensus.ChainReader, blockCacheWriter consensus.BlockCacheWriter, txPool consensus.TxPoolReset, agency consensus.Agency) error {
+func (cbft *Cbft) Start(chain consensus.ChainReader, blockCacheWriter consensus.BlockCacheWriter, txPool consensus.TxPoolReset, agency consensus.Agency) (err error) {
 	cbft.log.Info("~ Start cbft consensus")
 	cbft.blockChain = chain
 	cbft.txPool = txPool
 	cbft.blockCacheWriter = blockCacheWriter
 	cbft.asyncExecutor = executor.NewAsyncExecutor(blockCacheWriter.Execute)
+	checker, checkValidator := agency.(consensus.LocalValidatorChecker)
+	if checkValidator {
+		defer func() {
+			if err != nil {
+				cbft.asyncExecutor.Stop()
+				if cbft.wal != nil {
+					cbft.wal.Close()
+				}
+				cbft.evPool.Close()
+			}
+		}()
+	}
 
 	//Initialize block tree
-	block := chain.GetBlock(chain.CurrentHeader().Hash(), chain.CurrentHeader().Number.Uint64())
-	//block := chain.CurrentBlock()
+	// Header sync may be ahead of execution. Consensus and WAL recovery
+	// resume from the same committed block.
+	block := chain.CurrentBlock()
 	isGenesis := func() bool {
 		return block.NumberU64() == 0
 	}
@@ -259,8 +272,9 @@ func (cbft *Cbft) Start(chain consensus.ChainReader, blockCacheWriter consensus.
 	// init handler and router to process message.
 	// cbft -> handler -> router.
 	cbft.network = network.NewEngineManger(cbft) // init engineManager as handler.
-	// Start the handler to process the message.
-	go cbft.network.Start()
+	if !checkValidator {
+		cbft.network.Start()
+	}
 
 	if cbft.config.Option.Node == nil {
 		cbft.config.Option.Node = enode.NewV4(&cbft.nodeServiceContext.Config().NodeKey().PublicKey, nil, 0, 0)
@@ -293,6 +307,14 @@ func (cbft *Cbft) Start(chain consensus.ChainReader, blockCacheWriter consensus.
 	if err := cbft.LoadWal(); err != nil {
 		cbft.log.Error("Load wal failed", "err", err)
 		return err
+	}
+	if checkValidator {
+		if cbft.IsConsensusNode() {
+			if err := checker.CheckLocalValidator(); err != nil {
+				return err
+			}
+		}
+		cbft.network.Start()
 	}
 	utils.SetFalse(&cbft.loading)
 
@@ -640,7 +662,8 @@ func (cbft *Cbft) VerifyHeader(chain consensus.ChainReader, header *types.Header
 	// Short circuit if the header is known, or its parent not
 	number := header.Number.Uint64()
 	if chain.GetHeader(header.Hash(), number) != nil {
-		return nil
+		// The historical header hash does not cover the optional withdrawals root.
+		return header.ValidateWithdrawalsRoot()
 	}
 
 	parent := chain.GetHeader(header.ParentHash, number-1)
@@ -692,6 +715,9 @@ func (cbft *Cbft) verifyHeader(chain consensus.ChainReader, header *types.Header
 		cbft.log.Error("Verify header fail, Extra field is too long", "number", header.Number, "hash", header.CacheHash())
 		return fmt.Errorf("verify header fail, Extra field is too long, number:%d, hash:%s", header.Number.Uint64(), header.CacheHash().String())
 	}
+	if err := header.ValidateWithdrawalsRoot(); err != nil {
+		return err
+	}
 
 	// Verify that the gasUsed is <= gasLimit
 	if header.GasUsed > header.GasLimit {
@@ -721,6 +747,12 @@ func (cbft *Cbft) verifyHeader(chain consensus.ChainReader, header *types.Header
 	} else if err := misc.VerifyEip1559Header(chain.Config(), parent, header); err != nil {
 		// Verify the header's EIP-1559 attributes.
 		return err
+	}
+
+	if header.WithdrawalsHash != nil {
+		if hawking, certain := consensus.IsHawkingEnabled(chain.Config(), header.Number, parent, consensus.StateAtFromChain(chain)); certain && !hawking {
+			return fmt.Errorf("invalid withdrawalsHash before hawking")
+		}
 	}
 
 	return nil
@@ -811,9 +843,12 @@ func (cbft *Cbft) Prepare(chain consensus.ChainReader, header *types.Header) err
 // rewards given, and returns the final block.
 func (cbft *Cbft) Finalize(chain consensus.ChainReader, header *types.Header, state *state.StateDB,
 	txs []*types.Transaction, receipts []*types.Receipt, withdrawals []*types.Withdrawal) (*types.Block, error) {
+	if err := header.ValidateWithdrawals(withdrawals); err != nil {
+		return nil, err
+	}
 	header.Root = state.IntermediateRoot(true)
 	cbft.log.Debug("Finalize block", "hash", header.Hash(), "number", header.Number, "txs", len(txs), "receipts", len(receipts), "root", header.Root.String())
-	return types.NewBlock(header, txs, receipts, new(trie.Trie)), nil
+	return types.NewBlock(header, txs, receipts, new(trie.Trie)).WithWithdrawals(withdrawals), nil
 }
 
 // Seal is used to generate a block, and block data is
@@ -1443,7 +1478,7 @@ func (cbft *Cbft) commitBlock(commitBlock *types.Block, commitQC *ctypes.QuorumC
 		cbft.updateChainStateHook(qcState, lockState, commitState)
 	}
 	cbft.log.Info("CommitBlock, send consensus result to worker", "number", commitBlock.Number(), "hash", commitBlock.Hash())
-	cpy := types.NewBlockWithHeader(commitBlock.Header()).WithBody(commitBlock.Transactions(), commitBlock.ExtraData())
+	cpy := commitBlock.WithBody(commitBlock.Transactions(), commitBlock.ExtraData()).WithWithdrawals(commitBlock.Withdrawals())
 	cbft.eventMux.Post(cbfttypes.CbftResult{
 		Block:              cpy,
 		ExtraData:          extra,
@@ -1567,6 +1602,22 @@ func (cbft *Cbft) checkViewChangeQC(pb *protocols.PrepareBlock) error {
 		_, _, _, _, hash, number := pb.ViewChangeQC.MaxBlock()
 		return pb.Block.NumberU64() == number+1 && pb.Block.ParentHash() == hash
 	}
+	// ViewChangeQC must certify the view that led into this prepareBlock:
+	// same-epoch new view -> previous viewNumber; new epoch (view 0) -> previous epoch.
+	boundViewChangeQC := func(pb *protocols.PrepareBlock) error {
+		if pb.ViewNumber == 0 {
+			if pb.Epoch == 0 {
+				return fmt.Errorf("viewChangeQC unexpected on genesis epoch")
+			}
+			for _, vc := range pb.ViewChangeQC.QCs {
+				if vc.Epoch != pb.Epoch-1 {
+					return fmt.Errorf("viewChangeQC epoch mismatch for new epoch, qcEpoch:%d, prepareEpoch:%d", vc.Epoch, pb.Epoch)
+				}
+			}
+			return nil
+		}
+		return pb.ViewChangeQC.EqualAll(pb.Epoch, pb.ViewNumber-1)
+	}
 
 	if needViewChangeQC(pb) && pb.ViewChangeQC == nil {
 		return authFailedError{err: fmt.Errorf("prepareBlock need ViewChangeQC")}
@@ -1574,6 +1625,9 @@ func (cbft *Cbft) checkViewChangeQC(pb *protocols.PrepareBlock) error {
 	if pb.ViewChangeQC != nil {
 		if !baseViewChangeQC(pb) {
 			return authFailedError{err: fmt.Errorf("prepareBlock is not based on viewChangeQC maxBlock, viewchangeQC:%s, PrepareBlock:%s", pb.ViewChangeQC.String(), pb.String())}
+		}
+		if err := boundViewChangeQC(pb); err != nil {
+			return authFailedError{err: fmt.Errorf("viewChangeQC not bound to previous view: %v", err)}
 		}
 		if err := cbft.verifyViewChangeQC(pb.ViewChangeQC); err != nil {
 			return err

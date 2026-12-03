@@ -42,16 +42,19 @@ type journalGenerator struct {
 	// It's deprecated but keep it here for background compatibility.
 	Wiping bool
 
-	Done     bool // Whether the generator finished creating the snapshot
-	Marker   []byte
-	Accounts uint64
-	Slots    uint64
-	Storage  uint64
+	Done           bool // Whether the generator finished creating the snapshot
+	Marker         []byte
+	Accounts       uint64
+	Slots          uint64
+	Storage        uint64
+	StorageRepairs []common.Hash `rlp:"optional"`
+	RepairMarker   []byte        `rlp:"optional"`
 }
 
 // journalDestruct is an account deletion entry in a diffLayer's disk journal.
 type journalDestruct struct {
-	Hash common.Hash
+	Hash          common.Hash
+	RepairStorage bool `rlp:"optional"`
 }
 
 // journalAccount is an account entry in a diffLayer's disk journal.
@@ -110,8 +113,10 @@ func loadAndParseJournal(db ethdb.KeyValueStore, base *diskLayer) (snapshot, jou
 	// is not matched with disk layer; or the it's the legacy-format journal,
 	// etc.), we just discard all diffs and try to recover them later.
 	var current snapshot = base
-	err := iterateJournal(db, func(parent common.Hash, root common.Hash, destructSet map[common.Hash]struct{}, accountData map[common.Hash][]byte, storageData map[common.Hash]map[common.Hash][]byte) error {
-		current = newDiffLayer(current, root, destructSet, accountData, storageData)
+	err := iterateJournal(db, func(parent common.Hash, root common.Hash, destructSet map[common.Hash]struct{}, accountData map[common.Hash][]byte, storageData map[common.Hash]map[common.Hash][]byte, repairs map[common.Hash]struct{}) error {
+		layer := newDiffLayer(current, root, destructSet, accountData, storageData)
+		layer.storageRepairs = repairs
+		current = layer
 		return nil
 	})
 	if err != nil {
@@ -174,15 +179,24 @@ func loadSnapshot(diskdb ethdb.KeyValueStore, triedb *trie.Database, root common
 	}
 	// Everything loaded correctly, resume any suspended operations
 	// if the background generation is allowed
-	if !generator.Done && !noBuild {
-		base.genPending = make(chan struct{})
-		base.genAbort = make(chan chan *generatorStats)
-
+	if len(generator.StorageRepairs) > 0 {
+		base.storageRepairs = make(map[common.Hash]struct{}, len(generator.StorageRepairs))
+		for _, hash := range generator.StorageRepairs {
+			base.storageRepairs[hash] = struct{}{}
+		}
+	}
+	if generator.Done && len(generator.RepairMarker) == 2*common.HashLength {
+		account := common.BytesToHash(generator.RepairMarker[:common.HashLength])
+		if _, pending := base.storageRepairs[account]; pending {
+			base.repairMarker = generator.RepairMarker
+		}
+	}
+	if (!generator.Done || len(base.storageRepairs) != 0) && !noBuild {
 		var origin uint64
 		if len(generator.Marker) >= 8 {
 			origin = binary.BigEndian.Uint64(generator.Marker)
 		}
-		go base.generate(&generatorStats{
+		base.startGeneration(&generatorStats{
 			origin:   origin,
 			start:    time.Now(),
 			accounts: generator.Accounts,
@@ -196,15 +210,12 @@ func loadSnapshot(diskdb ethdb.KeyValueStore, triedb *trie.Database, root common
 // Journal terminates any in-progress snapshot generation, also implicitly pushing
 // the progress into the database.
 func (dl *diskLayer) Journal(buffer *bytes.Buffer) (common.Hash, error) {
-	// If the snapshot is currently being generated, abort it
-	var stats *generatorStats
-	if dl.genAbort != nil {
-		abort := make(chan *generatorStats)
-		dl.genAbort <- abort
-
-		if stats = <-abort; stats != nil {
-			stats.Log("Journalling in-progress snapshot", dl.root, dl.genMarker)
-		}
+	stats, err := dl.stopGeneration()
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if stats != nil {
+		stats.Log("Journalling in-progress snapshot", dl.root, dl.genMarker)
 	}
 	// Ensure the layer didn't get stale
 	dl.lock.RLock()
@@ -214,7 +225,7 @@ func (dl *diskLayer) Journal(buffer *bytes.Buffer) (common.Hash, error) {
 		return common.Hash{}, ErrSnapshotStale
 	}
 	// Ensure the generator stats is written even if none was ran this cycle
-	journalProgress(dl.diskdb, dl.genMarker, stats)
+	journalProgress(dl.diskdb, dl.genMarker, stats, dl.storageRepairs, dl.repairMarker)
 
 	log.Debug("Journalled disk layer", "root", dl.root)
 	return dl.root, nil
@@ -241,7 +252,8 @@ func (dl *diffLayer) Journal(buffer *bytes.Buffer) (common.Hash, error) {
 	}
 	destructs := make([]journalDestruct, 0, len(dl.destructSet))
 	for hash := range dl.destructSet {
-		destructs = append(destructs, journalDestruct{Hash: hash})
+		_, repair := dl.storageRepairs[hash]
+		destructs = append(destructs, journalDestruct{Hash: hash, RepairStorage: repair})
 	}
 	if err := rlp.Encode(buffer, destructs); err != nil {
 		return common.Hash{}, err
@@ -272,7 +284,7 @@ func (dl *diffLayer) Journal(buffer *bytes.Buffer) (common.Hash, error) {
 
 // journalCallback is a function which is invoked by iterateJournal, every
 // time a difflayer is loaded from disk.
-type journalCallback = func(parent common.Hash, root common.Hash, destructs map[common.Hash]struct{}, accounts map[common.Hash][]byte, storage map[common.Hash]map[common.Hash][]byte) error
+type journalCallback = func(parent common.Hash, root common.Hash, destructs map[common.Hash]struct{}, accounts map[common.Hash][]byte, storage map[common.Hash]map[common.Hash][]byte, repairs map[common.Hash]struct{}) error
 
 // iterateJournal iterates through the journalled difflayers, loading them from
 // the database, and invoking the callback for each loaded layer.
@@ -317,6 +329,7 @@ func iterateJournal(db ethdb.KeyValueReader, callback journalCallback) error {
 			destructSet = make(map[common.Hash]struct{})
 			accountData = make(map[common.Hash][]byte)
 			storageData = make(map[common.Hash]map[common.Hash][]byte)
+			repairs     map[common.Hash]struct{}
 		)
 		// Read the next diff journal entry
 		if err := r.Decode(&root); err != nil {
@@ -337,6 +350,12 @@ func iterateJournal(db ethdb.KeyValueReader, callback journalCallback) error {
 		}
 		for _, entry := range destructs {
 			destructSet[entry.Hash] = struct{}{}
+			if entry.RepairStorage {
+				if repairs == nil {
+					repairs = make(map[common.Hash]struct{})
+				}
+				repairs[entry.Hash] = struct{}{}
+			}
 		}
 		for _, entry := range accounts {
 			if len(entry.Blob) > 0 { // RLP loses nil-ness, but `[]byte{}` is not a valid item, so reinterpret that
@@ -356,7 +375,7 @@ func iterateJournal(db ethdb.KeyValueReader, callback journalCallback) error {
 			}
 			storageData[entry.Hash] = slots
 		}
-		if err := callback(parent, root, destructSet, accountData, storageData); err != nil {
+		if err := callback(parent, root, destructSet, accountData, storageData, repairs); err != nil {
 			return err
 		}
 		parent = root

@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"bytes"
 	"context"
 	"hash/fnv"
 	"math/big"
@@ -8,11 +9,17 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/PlatONnetwork/PlatON-Go/rlp"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
 	"github.com/PlatONnetwork/PlatON-Go/common/mock"
+	"github.com/PlatONnetwork/PlatON-Go/core/lru"
+	"github.com/PlatONnetwork/PlatON-Go/crypto"
+	"github.com/PlatONnetwork/PlatON-Go/params"
+	"github.com/PlatONnetwork/PlatON-Go/x/gov"
+	"github.com/PlatONnetwork/wagon/wasm"
 )
 
 func TestWasmRun(t *testing.T) {
@@ -189,6 +196,121 @@ func TestWasmRun(t *testing.T) {
 	ret, err = badEngine3.Run(nil, false)
 	assert.NotNil(t, err)
 	assert.Nil(t, ret)
+}
+
+func TestWasmChainModuleMemoryLimitAtHawking(t *testing.T) {
+	encodeModule := func(pages uint32) []byte {
+		t.Helper()
+		var code bytes.Buffer
+		sections := []wasm.Section{
+			&wasm.SectionTypes{Entries: []wasm.FunctionSig{{Form: wasm.TypeFunc}}},
+			&wasm.SectionFunctions{Types: []uint32{0}},
+			&wasm.SectionMemories{Entries: []wasm.Memory{{Limits: wasm.ResizableLimits{Initial: pages}}}},
+			&wasm.SectionExports{Entries: map[string]wasm.ExportEntry{callEntryName: {FieldStr: callEntryName, Kind: wasm.ExternalFunction}}},
+			&wasm.SectionCode{Bodies: []wasm.FunctionBody{{}}},
+		}
+		require.NoError(t, wasm.EncodeModule(&code, &wasm.Module{Sections: sections}))
+		return code.Bytes()
+	}
+	// One extra page is enough to check the rule without a large allocation.
+	oversized := encodeModule(memoryLimit/(64*1024) + 1)
+	statedb := mock.NewMockStateDB()
+	governance := gov.NewGovDB(nil)
+	require.NoError(t, governance.AddActiveVersion(params.FORKVERSION_1_5_0, 0, statedb))
+	engine := &wagonEngine{
+		evm: &EVM{
+			Context:     BlockContext{BlockNumber: big.NewInt(9)},
+			StateDB:     statedb,
+			chainConfig: &params.ChainConfig{GenesisVersion: params.FORKVERSION_1_5_0},
+		},
+		contract: &Contract{Code: oversized, CodeAddr: &common.Address{0x9f}},
+	}
+	for _, deploy := range []bool{false, true} {
+		_, _, err := engine.MakeModule(deploy)
+		require.NoError(t, err)
+	}
+	engine.evm.Context.BlockNumber.SetInt64(10)
+	require.NoError(t, governance.AddActiveVersion(params.FORKVERSION_1_6_0, 10, statedb))
+	for _, deploy := range []bool{false, true} {
+		_, _, err := engine.MakeModule(deploy)
+		require.ErrorContains(t, err, "WASM initial memory exceeds")
+	}
+	cache, key := engine.moduleCacheKey()
+	require.False(t, cache.Contains(key))
+
+	engine.contract.Code = encodeModule(1)
+	for _, deploy := range []bool{false, true} {
+		_, _, err := engine.MakeModule(deploy)
+		require.NoError(t, err)
+	}
+}
+
+func TestWasmSimulationCacheAndCancellation(t *testing.T) {
+	code, err := os.ReadFile("./testdata/contract_hello.wasm")
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engine := &wagonEngine{
+		evm:      &EVM{Context: BlockContext{BlockNumber: big.NewInt(5), Ctx: ctx}},
+		contract: &Contract{Code: code, CodeAddr: &common.Address{0x9e}, Gas: 100000},
+	}
+	cache, key := engine.moduleCacheKey()
+	require.Same(t, lru.LegacyWasmCache(), cache)
+	require.Equal(t, common.BytesToHash(engine.contract.CodeAddr[:]), key)
+	chainModule, _, err := engine.MakeModule(false)
+	require.NoError(t, err)
+	engine.evm.chainConfig = &params.ChainConfig{GenesisVersion: params.FORKVERSION_1_6_0}
+	cache, key = engine.moduleCacheKey()
+	require.Same(t, lru.WasmCache(), cache)
+	require.Equal(t, crypto.Keccak256Hash(code), key)
+	module, _, err := engine.MakeModule(false)
+	require.NoError(t, err)
+	require.NotSame(t, chainModule, module)
+	engine.config.Simulation = true
+	simulatedModule, index, err := engine.MakeModule(false)
+	require.NoError(t, err)
+	require.NotSame(t, chainModule, simulatedModule)
+	require.NotSame(t, module, simulatedModule)
+	cachedModule, _, err := engine.MakeModule(false)
+	require.NoError(t, err)
+	require.Same(t, simulatedModule, cachedModule)
+
+	require.NoError(t, engine.prepare(simulatedModule, callData(t, "get_vector_size")))
+	defer engine.vm.Close()
+	cancel()
+	_, err = engine.exec(index)
+	require.ErrorIs(t, err, ErrAbort)
+}
+
+func TestWasmSimulationBudgetScope(t *testing.T) {
+	ctx := WithWasmSimulationBudget(context.Background())
+	require.Equal(t, ctx, WithWasmSimulationBudget(ctx))
+	charge := func(engine *wagonEngine, ctx context.Context, bytes uint64) {
+		t.Helper()
+		end, err := engine.beginSimulation(ctx)
+		require.NoError(t, err)
+		defer end()
+		engine.evm.wasmSimulation.budget.charge(bytes)
+	}
+	slots := len(simulationWasmExecutions)
+	first := &wagonEngine{evm: new(EVM)}
+	charge(first, ctx, 16)
+	require.Equal(t, slots, len(simulationWasmExecutions))
+	charge(first, ctx, 32)
+	require.Equal(t, slots, len(simulationWasmExecutions))
+	retry := &wagonEngine{evm: new(EVM)}
+	charge(retry, ctx, 8)
+	budget := retry.evm.wasmSimulation.budget
+	require.Same(t, first.evm.wasmSimulation.budget, budget)
+	require.Equal(t, uint64(simulationWasmAllocLimit-56), budget.remaining.Load())
+
+	budget.remaining.Store(0)
+	require.PanicsWithValue(t, ErrWASMSimulationLimit, func() { budget.charge(1) })
+	require.ErrorIs(t, first.evm.WasmSimulationError(), ErrWASMSimulationLimit)
+	other := &wagonEngine{evm: new(EVM)}
+	charge(other, WithWasmSimulationBudget(context.Background()), 16)
+	require.NoError(t, other.evm.WasmSimulationError())
+	require.Equal(t, uint64(simulationWasmAllocLimit-16), other.evm.wasmSimulation.budget.remaining.Load())
 }
 
 func deployData(t *testing.T, funcName, filePath string) []byte {

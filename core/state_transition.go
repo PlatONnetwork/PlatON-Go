@@ -216,6 +216,12 @@ func ApplyMessage(evm *vm.EVM, msg Message, gp *GasPool) (*ExecutionResult, erro
 	return NewStateTransition(evm, msg, gp).TransitionDb()
 }
 
+// hawkingActive is the execution-side Hawking check. On the activation block
+// governance BeginBlock has already written 1.6.0 into state before any tx runs.
+func (st *StateTransition) hawkingActive() bool {
+	return gov.HawkingActive(st.evm.ChainConfig(), st.evm.Context.BlockNumber, st.state)
+}
+
 // to returns the recipient of the message.
 func (st *StateTransition) to() common.Address {
 	if st.msg == nil || st.msg.To() == nil /* contract creation */ {
@@ -332,6 +338,16 @@ func (st *StateTransition) isContractIvk() bool {
 // However if any consensus issue encountered, return the error directly with
 // nil evm execution result.
 func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
+	parent := st.evm.Context.Ctx
+	if parent != nil && parent.Err() != nil {
+		return nil, parent.Err()
+	}
+	// Reject oversized init code before buyGas. A later return would leave
+	// the gas pool and the sender's prepaid balance deducted.
+	if st.msg.To() == nil && len(st.data) > params.MaxInitCodeSize && st.hawkingActive() {
+		return nil, fmt.Errorf("%w: code size %v limit %v", ErrMaxInitCodeSizeExceeded, len(st.data), params.MaxInitCodeSize)
+	}
+
 	// because of the inconsistent logics of serial and parallel,
 	// tx added a check to determine whether it is a contract invoking.
 	isContractIvk := st.isContractIvk()
@@ -364,11 +380,10 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 		contractCreation = msg.To() == nil
 	)
 
-	// Check whether the init code size has been exceeded.
-	dirac := gov.NewGov(st.evm.SnapshotDB).Gte160VersionState(st.state)
+	hawking := st.hawkingActive()
 
 	// Check clauses 4-5, subtract intrinsic gas if everything is correct
-	gas, err := IntrinsicGas(st.data, st.msg.AccessList(), contractCreation, dirac)
+	gas, err := IntrinsicGas(st.data, st.msg.AccessList(), contractCreation, hawking)
 	if err != nil {
 		return nil, err
 	}
@@ -382,25 +397,22 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 		return nil, fmt.Errorf("%w: address %v", ErrInsufficientFundsForTransfer, msg.From().Hex())
 	}
 
-	// Set up the initial access list.
-	if dirac && contractCreation && len(st.data) > params.MaxInitCodeSize {
-		return nil, fmt.Errorf("%w: code size %v limit %v", ErrMaxInitCodeSizeExceeded, len(st.data), params.MaxInitCodeSize)
-	}
-
 	// Limit the time it takes for a virtual machine to execute the smart contract,
 	// Except precompiled contracts.
-	ctx := context.Background()
-	var cancelFn context.CancelFunc
 	if st.evm.GetVMConfig().VmTimeoutDuration > 0 &&
 		(contractCreation || !vm.IsPrecompiledContract(*(msg.To()), st.evm.ChainConfig().Rules(st.evm.Context.BlockNumber), gov.NewGov(st.evm.SnapshotDB).Gte150VersionState(st.state))) {
 		timeout := time.Duration(st.evm.GetVMConfig().VmTimeoutDuration) * time.Millisecond
-		ctx, cancelFn = context.WithTimeout(ctx, timeout)
-	} else {
-		ctx, cancelFn = context.WithCancel(ctx)
+		ctx := parent
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		st.evm.Context.Ctx = ctx
+		defer func() {
+			cancel()
+			st.evm.Context.Ctx = parent
+		}()
 	}
-	defer cancelFn()
-	// set req context to vm context
-	st.evm.Context.Ctx = ctx
 
 	pauli := gov.NewGov(st.evm.SnapshotDB).Gte150VersionState(st.state)
 
@@ -408,8 +420,8 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 	// - prepare accessList(post-berlin)
 	// - reset transient storage(eip 1153)
 	rules := params.Rules{
-		IsPauli: pauli,
-		IsDirac: dirac,
+		IsPauli:   pauli,
+		IsHawking: hawking,
 	}
 	st.state.Prepare(rules, msg.From(), st.evm.Context.Coinbase, msg.To(), vm.ActivePrecompiles(st.state), msg.AccessList())
 
@@ -426,6 +438,16 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 		ret, st.gas, vmerr = st.evm.Call(sender, st.to(), st.data, st.gas, st.value)
 	}
 
+	if parent != nil && parent.Err() != nil {
+		return nil, parent.Err()
+	}
+	if hawking {
+		if state, ok := st.state.(interface{ Error() error }); ok {
+			if err := state.Error(); err != nil {
+				return nil, fmt.Errorf("cannot execute with unavailable state: %w", err)
+			}
+		}
+	}
 	if vmerr != nil {
 		log.Info("VM returned with error", "blockNumber", st.evm.Context.BlockNumber, "txHash", st.evm.StateDB.TxHash().TerminalString(), "err", vmerr)
 		// A possible consensus-error would be if there wasn't

@@ -37,9 +37,13 @@ type diskLayer struct {
 	root  common.Hash // Root hash of the base snapshot
 	stale bool        // Signals that the layer became stale (state progressed)
 
-	genMarker  []byte                    // Marker for the state that's indexed during initial layer generation
-	genPending chan struct{}             // Notification channel when generation is done (test synchronicity)
-	genAbort   chan chan *generatorStats // Notification channel to abort generating the snapshot in this layer
+	genMarker      []byte        // Marker for the state indexed during initial generation
+	genPending     chan struct{} // Closed when the worker exits, including on failure
+	genAbort       chan struct{} // Closed to request that the worker stop
+	genStats       *generatorStats
+	genErr         error
+	storageRepairs map[common.Hash]struct{}
+	repairMarker   []byte // Account hash and last verified slot, committed with the data
 
 	lock sync.RWMutex
 }
@@ -128,6 +132,9 @@ func (dl *diskLayer) Storage(accountHash, storageHash common.Hash) ([]byte, erro
 	// the original should be marked as unusable).
 	if dl.stale {
 		return nil, ErrSnapshotStale
+	}
+	if _, pending := dl.storageRepairs[accountHash]; pending {
+		return nil, ErrNotCoveredYet
 	}
 	key := append(accountHash[:], storageHash[:]...)
 

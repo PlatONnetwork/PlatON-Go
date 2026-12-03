@@ -18,6 +18,7 @@ package cbft
 
 import (
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
@@ -26,13 +27,17 @@ import (
 	"github.com/PlatONnetwork/PlatON-Go/p2p/enode"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/PlatONnetwork/PlatON-Go/common"
+	"github.com/PlatONnetwork/PlatON-Go/consensus"
 	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/fetcher"
 	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/network"
 	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/protocols"
+	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/state"
 	types2 "github.com/PlatONnetwork/PlatON-Go/consensus/cbft/types"
 	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/utils"
+	"github.com/PlatONnetwork/PlatON-Go/consensus/cbft/validator"
 	"github.com/PlatONnetwork/PlatON-Go/core/types"
 )
 
@@ -305,6 +310,125 @@ func TestSyncBlock(t *testing.T) {
 	//nodes[1].engine.syncMsgCh <- &types2.MsgInfo{PeerID: "id", Msg: qcBlocks}
 	//time.Sleep(1000 * time.Millisecond)
 	assert.Equal(t, uint64(3), nodes[1].engine.state.HighestQCBlock().NumberU64())
+}
+
+func TestFetchAcrossEpochExecutesVerifiedBlocks(t *testing.T) {
+	const epoch = state.DefaultEpoch
+	pk, keys, validators := GenerateCbftNode(4)
+	node := MockNode(pk[0], keys[0], validators, 200000, 10)
+	node.agency = validator.NewMockAgency(validators, 2)
+	finished := make(chan uint64, 1)
+	node.engine.insertBlockQCHook = func(block *types.Block, _ *types2.QuorumCert) {
+		if block.NumberU64() == 3 {
+			finished <- node.engine.state.Epoch()
+		}
+	}
+	require.NoError(t, node.Start())
+	t.Cleanup(func() {
+		node.engine.Close()
+		node.engine.Stop()
+	})
+
+	parent := node.chain.Genesis()
+	response := &protocols.QCBlockList{}
+	for i, blockEpoch := range []uint64{epoch, epoch, epoch + 1} {
+		block := NewBlockWithSign(parent.Hash(), parent.NumberU64()+1, node)
+		index := uint32(i)
+		if blockEpoch != epoch {
+			index = 0
+		}
+		votes := make(map[uint32]*protocols.PrepareVote)
+		for j, key := range keys {
+			votes[uint32(j)] = mockPrepareVote(key, blockEpoch, 0, index, uint32(j), block.Hash(), block.NumberU64(), nil)
+		}
+		response.Blocks = append(response.Blocks, block)
+		response.QC = append(response.QC, mockPrepareQC(uint32(len(keys)), votes))
+		parent = block
+	}
+	boundary := response.QC[1]
+	msg := mockViewChange(keys[0], epoch+1, 0, boundary.BlockHash, boundary.BlockNumber, 0, boundary)
+	require.NoError(t, node.engine.ReceiveMessage(types2.NewMsgInfo(msg, "peer")))
+	require.Eventually(t, func() bool { return node.engine.fetcher.Len() == 1 }, 2*time.Second, 5*time.Millisecond)
+	require.NoError(t, node.engine.ReceiveSyncMsg(types2.NewMsgInfo(response, "peer")))
+	select {
+	case got := <-finished:
+		require.Equal(t, uint64(epoch+1), got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("did not insert the first block in the next epoch")
+	}
+	require.Equal(t, response.Blocks[2].Hash(), node.engine.state.HighestQCBlock().Hash())
+}
+
+type fetchExecutionRecorder struct {
+	consensus.BlockCacheWriter
+	calls int
+}
+
+func (w *fetchExecutionRecorder) Execute(block, parent *types.Block) error {
+	w.calls++
+	return nil
+}
+
+func TestExecuteFetchedBlockValidatesBeforeExecution(t *testing.T) {
+	const epoch = state.DefaultEpoch
+	_, keys, validators := GenerateCbftNode(4)
+	parent := NewBlock(common.Hash{}, 0)
+	header := NewBlock(parent.Hash(), 1).Header()
+	header.TxHash = types.EmptyRootHash
+	block := types.NewBlockWithHeader(header)
+	votes := make(map[uint32]*protocols.PrepareVote)
+	for i, key := range keys {
+		votes[uint32(i)] = mockPrepareVote(key, epoch, 0, 0, uint32(i), block.Hash(), block.NumberU64(), nil)
+	}
+	qc := mockPrepareQC(uint32(len(keys)), votes)
+	require.NotNil(t, qc)
+	wrongHash, invalidSignature, malformedBitmap := *qc, *qc, *qc
+	wrongHash.BlockHash = parent.Hash()
+	invalidSignature.Signature = types2.Signature{}
+	malformedBitmap.ValidatorSet = &utils.BitArray{Bits: qc.ValidatorSet.Size()}
+	unexpectedBody := block.WithBody([]*types.Transaction{types.NewTransaction(0, common.Address{}, common.Big0, 21000, big.NewInt(1), nil)}, nil)
+
+	writer := &fetchExecutionRecorder{}
+	engine := &Cbft{
+		blockCacheWriter: writer,
+		validatorPool:    validator.NewValidatorPool(validator.NewStaticAgency(validators), 0, epoch, validators[0].Node.ID()),
+		asyncCallCh:      make(chan func()),
+		exitCh:           make(chan struct{}),
+		log:              log.New(),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case run := <-engine.asyncCallCh:
+				run()
+			case <-engine.exitCh:
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(engine.exitCh)
+		<-done
+	})
+	for _, test := range []struct {
+		name  string
+		block *types.Block
+		qc    *types2.QuorumCert
+		err   string
+	}{
+		{"missing QC", block, nil, "missing fetched block QC"},
+		{"unrelated QC", block, &wrongHash, "not the corresponding qc"},
+		{"invalid signature", block, &invalidSignature, "verify prepare qc failed"},
+		{"malformed bitmap", block, &malformedBitmap, "invalid validator bitmap"},
+		{"unexpected transactions", unexpectedBody, qc, "transaction root mismatch"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.ErrorContains(t, engine.executeFetchedBlock(test.block, parent, test.qc), test.err)
+			require.Zero(t, writer.calls)
+		})
+	}
 }
 
 func TestFetchBlockRules(t *testing.T) {

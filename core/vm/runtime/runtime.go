@@ -105,8 +105,8 @@ func Execute(code, input []byte, cfg *Config) ([]byte, *state.StateDB, error) {
 		vmenv   = NewEnv(cfg)
 		sender  = vm.AccountRef(cfg.Origin)
 		rules   = params.Rules{
-			IsPauli: gov.NewGov(snapshotdb.Instance()).Gte150VersionState(cfg.State),
-			IsDirac: gov.NewGov(snapshotdb.Instance()).Gte160VersionState(cfg.State),
+			IsPauli:   gov.NewGov(snapshotdb.Instance()).Gte150VersionState(cfg.State),
+			IsHawking: gov.HawkingActive(cfg.ChainConfig, cfg.BlockNumber, cfg.State),
 		}
 	)
 	// Execute the preparatory steps for state transition which includes:
@@ -143,8 +143,8 @@ func Create(input []byte, cfg *Config) ([]byte, common.Address, uint64, error) {
 		vmenv  = NewEnv(cfg)
 		sender = vm.AccountRef(cfg.Origin)
 		rules  = params.Rules{
-			IsPauli: gov.NewGov(snapshotdb.Instance()).Gte150VersionState(cfg.State),
-			IsDirac: gov.NewGov(snapshotdb.Instance()).Gte160VersionState(cfg.State),
+			IsPauli:   gov.NewGov(snapshotdb.Instance()).Gte150VersionState(cfg.State),
+			IsHawking: gov.HawkingActive(cfg.ChainConfig, cfg.BlockNumber, cfg.State),
 		}
 	)
 	vmenv.Context.Ctx = context.TODO()
@@ -177,8 +177,8 @@ func Call(address common.Address, input []byte, cfg *Config) ([]byte, uint64, er
 	sender := cfg.State.GetOrNewStateObject(cfg.Origin)
 	statedb := cfg.State
 	rules := params.Rules{
-		IsPauli: gov.NewGov(snapshotdb.Instance()).Gte150VersionState(statedb),
-		IsDirac: gov.NewGov(snapshotdb.Instance()).Gte160VersionState(statedb),
+		IsPauli:   gov.NewGov(snapshotdb.Instance()).Gte150VersionState(statedb),
+		IsHawking: gov.HawkingActive(cfg.ChainConfig, cfg.BlockNumber, statedb),
 	}
 	// Execute the preparatory steps for state transition which includes:
 	// - prepare accessList(post-berlin)
