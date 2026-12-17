@@ -1666,18 +1666,20 @@ func MigrateInnerContract(proc *exec.Process, newAddr, val, valLen, callCost, ca
 
 	oldBalance := new(big.Int).Set(ctx.evm.StateDB.GetBalance(oldContract))
 
-	// migrate balance from old contract to new contract
 	ctx.evm.Context.Transfer(ctx.evm.StateDB, oldContract, newContract, oldBalance)
-	// transfer balance from sender to new contract
-	ctx.evm.Context.Transfer(ctx.evm.StateDB, sender, newContract, bValue)
+	// Under Hawking the full balance already includes any value paid by the
+	// migrating contract itself. Keep the historical transfers for replay.
+	balance := oldBalance
+	if sender != oldContract || !wasmHawking(ctx) {
+		ctx.evm.Context.Transfer(ctx.evm.StateDB, sender, newContract, bValue)
+		balance = new(big.Int).Add(oldBalance, bValue)
+	}
 
 	// migrate stateObject storage from old contract to new contract
 	ctx.evm.StateDB.MigrateStorage(oldContract, newContract)
 
 	// suicided the old contract
 	ctx.evm.StateDB.Suicide(oldContract)
-
-	balance := new(big.Int).Add(bValue, oldBalance)
 
 	// init new contract context
 	contract := NewContract(AccountRef(sender), AccountRef(newContract), balance, gas)

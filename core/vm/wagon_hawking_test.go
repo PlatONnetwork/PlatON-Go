@@ -31,15 +31,18 @@ func TestWasmMigrationWithSnapshotsAtHawking(t *testing.T) {
 		GenesisVersion: params.FORKVERSION_1_5_0,
 		HawkingBlock:   big.NewInt(10),
 	}
-	caller, source := common.Address{1}, common.Address{2}
+	external, source := common.Address{1}, common.Address{2}
 	key, value := []byte("migration-key"), bytes.Repeat([]byte{0x33}, 32)
 	pendingKey := []byte("pending-key")
 	for _, test := range []struct {
-		name  string
-		extra int64
+		name       string
+		caller     common.Address
+		extra      int64
+		wantCredit int64
 	}{
-		{name: "zero value"},
-		{name: "one LAT", extra: params.LAT},
+		{name: "zero value", caller: external, wantCredit: 2 * params.LAT},
+		{name: "one LAT", caller: external, extra: params.LAT, wantCredit: 3 * params.LAT},
+		{name: "source as payer", caller: source, extra: params.LAT, wantCredit: 2 * params.LAT},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			disk := rawdb.NewMemoryDatabase()
@@ -57,7 +60,7 @@ func TestWasmMigrationWithSnapshotsAtHawking(t *testing.T) {
 			}
 			before, err := state.New(types.EmptyRootHash, db, snaps)
 			require.NoError(t, err)
-			before.SetBalance(caller, big.NewInt(params.LAT))
+			before.SetBalance(external, big.NewInt(params.LAT))
 			before.SetBalance(source, big.NewInt(2*params.LAT))
 			before.SetNonce(source, 1)
 			before.SetCode(source, code)
@@ -83,11 +86,11 @@ func TestWasmMigrationWithSnapshotsAtHawking(t *testing.T) {
 			vmConfig := Config{WasmType: Wagon}
 			evm := NewEVM(blockContext, TxContext{}, nil, statedb, config, vmConfig)
 			rules := config.Rules(config.HawkingBlock)
-			statedb.Prepare(rules, caller, common.Address{}, &source, nil, nil)
+			statedb.Prepare(rules, test.caller, common.Address{}, &source, nil, nil)
 			machine := newTestVM(evm)
 			machine.SetHostCtx(&VMContext{
 				evm:      evm,
-				contract: NewContract(AccountRef(caller), AccountRef(source), new(big.Int), 9_000_000),
+				contract: NewContract(AccountRef(test.caller), AccountRef(source), new(big.Int), 9_000_000),
 				config:   vmConfig,
 				gasTable: config.GasTable(config.HawkingBlock),
 			})
@@ -109,10 +112,132 @@ func TestWasmMigrationWithSnapshotsAtHawking(t *testing.T) {
 			after.SetHawkingStorageMigration(rules.IsHawking)
 			require.False(t, after.Exist(source))
 			require.Equal(t, code, after.GetCode(destination))
-			require.Equal(t, big.NewInt(params.LAT-test.extra), after.GetBalance(caller))
-			require.Equal(t, big.NewInt(2*params.LAT+test.extra), after.GetBalance(destination))
+			require.Equal(t, big.NewInt(3*params.LAT-test.wantCredit), after.GetBalance(external))
+			require.Equal(t, big.NewInt(test.wantCredit), after.GetBalance(destination))
 			require.Equal(t, value, after.GetState(destination, key))
 			require.Equal(t, value, after.GetState(destination, pendingKey))
+		})
+	}
+}
+
+// Observe the value passed to the constructor independently of the destination
+// account balance. The constructor can also fail to exercise the snapshot path.
+type migrationConstructor struct {
+	value *big.Int
+	err   error
+}
+
+func (*migrationConstructor) CanRun([]byte) bool { return true }
+
+func (c *migrationConstructor) Run(contract *Contract, _ []byte, _ bool) ([]byte, error) {
+	c.value = new(big.Int).Set(contract.Value())
+	return nil, c.err
+}
+
+func TestWasmMigrationAccounting(t *testing.T) {
+	const initial = 10
+	source, payer := common.Address{1}, common.Address{2}
+	destination := crypto.CreateAddress(source, 1)
+	for _, test := range []struct {
+		name         string
+		caller       common.Address
+		value        int64
+		wantCredit   int64
+		legacy       bool
+		configFork   bool
+		clone        bool
+		insufficient bool
+		revert       bool
+	}{
+		{name: "historical replay", legacy: true, caller: source, value: 3, wantCredit: 13},
+		{name: "governance activation", caller: source, value: 3, wantCredit: initial},
+		{name: "configured activation", configFork: true, caller: source, value: 3, wantCredit: initial},
+		{name: "clone", clone: true, caller: source, value: initial, wantCredit: initial},
+		{name: "zero value", caller: source, wantCredit: initial},
+		{name: "separate payer", caller: payer, value: 3, wantCredit: 13},
+		{name: "clone with separate payer", clone: true, caller: payer, value: 3, wantCredit: 13},
+		{name: "insufficient balance", caller: source, value: initial + 1, insufficient: true},
+		{name: "constructor revert", caller: source, value: 3, revert: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			disk := rawdb.NewMemoryDatabase()
+			defer disk.Close()
+			db, err := state.New(types.EmptyRootHash, state.NewDatabase(disk), nil)
+			require.NoError(t, err)
+			config := &params.ChainConfig{GenesisVersion: params.FORKVERSION_1_5_0}
+			height := big.NewInt(10)
+			snap := snapshotdb.Instance()
+			governance := gov.NewGovDB(snap)
+			require.NoError(t, governance.AddActiveVersion(config.GenesisVersion, 0, db))
+			if test.configFork {
+				config.HawkingBlock = height
+			} else if !test.legacy {
+				require.NoError(t, governance.AddActiveVersion(params.FORKVERSION_1_6_0, height.Uint64(), db))
+			}
+			db.SetNonce(source, 1)
+			db.SetCode(source, []byte{1})
+			db.SetBalance(source, big.NewInt(initial))
+			db.SetBalance(payer, big.NewInt(initial))
+			block := BlockContext{
+				BlockNumber: height,
+				CanTransfer: func(db StateDB, from common.Address, amount *big.Int) bool {
+					return db.GetBalance(from).Cmp(amount) >= 0
+				},
+				Transfer: func(db StateDB, from, to common.Address, amount *big.Int) {
+					if !test.legacy {
+						require.True(t, db.GetBalance(from).Cmp(amount) >= 0, "overdrawn migration account")
+					}
+					db.SubBalance(from, amount)
+					db.AddBalance(to, amount)
+				},
+			}
+			evm := NewEVM(block, TxContext{}, snap, db, config, Config{WasmType: Wagon})
+			constructor := new(migrationConstructor)
+			if test.revert {
+				constructor.err = ErrExecutionReverted
+			}
+			evm.interpreters = []Interpreter{constructor}
+			machine := newTestVM(evm)
+			machine.SetHostCtx(&VMContext{
+				evm:      evm,
+				contract: NewContract(AccountRef(test.caller), AccountRef(source), new(big.Int), 9_000_000),
+				gasTable: config.GasTable(height),
+			})
+			proc := exec.NewProcess(machine)
+			const output, value, gas, input, old = 0, 32, 64, 96, 128
+			_, err = proc.WriteAt([]byte{byte(test.value)}, value)
+			require.NoError(t, err)
+			migrate := func() int32 {
+				if test.clone {
+					_, err := proc.WriteAt(source.Bytes(), old)
+					require.NoError(t, err)
+					return MigrateCloneContract(proc, old, output, input, 0, value, 1, gas, 0)
+				}
+				return MigrateContract(proc, output, input, 1, value, 1, gas, 0)
+			}
+			if test.insufficient || test.revert {
+				if test.revert {
+					require.PanicsWithValue(t, ErrExecutionReverted, func() { migrate() })
+				} else {
+					require.Equal(t, int32(-1), migrate())
+					require.Nil(t, constructor.value)
+					require.Equal(t, uint64(1), db.GetNonce(source))
+				}
+				require.False(t, db.HasSuicided(source))
+				require.False(t, db.Exist(destination))
+				require.Equal(t, big.NewInt(initial), db.GetBalance(source))
+				require.Equal(t, big.NewInt(initial), db.GetBalance(payer))
+				return
+			}
+			require.Zero(t, migrate())
+			require.True(t, db.HasSuicided(source))
+			require.Zero(t, db.GetBalance(source).Sign())
+			require.Equal(t, big.NewInt(test.wantCredit), constructor.value)
+			require.Equal(t, constructor.value, db.GetBalance(destination))
+			if !test.legacy {
+				total := new(big.Int).Add(db.GetBalance(payer), db.GetBalance(destination))
+				require.Equal(t, big.NewInt(2*initial), total)
+			}
 		})
 	}
 }

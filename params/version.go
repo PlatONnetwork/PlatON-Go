@@ -22,10 +22,10 @@ import (
 
 const (
 	//These versions are meaning the current code version.
-	VersionMajor = 1          // Major version component of the current release
-	VersionMinor = 6          // Minor version component of the current release
-	VersionPatch = 0          // Patch version component of the current release
-	VersionMeta  = "unstable" // Version metadata to append to the version string
+	VersionMajor = 1        // Major version component of the current release
+	VersionMinor = 6        // Minor version component of the current release
+	VersionPatch = 0        // Patch version component of the current release
+	VersionMeta  = "stable" // Stable releases use the plain version number.
 
 	//CAUTION: DO NOT MODIFY THIS ONCE THE CHAIN HAS BEEN INITIALIZED!!!
 	//nolint:staticcheck
@@ -50,7 +50,7 @@ var Version = func() string {
 // VersionWithMeta holds the textual version string including the metadata.
 var VersionWithMeta = func() string {
 	v := Version
-	if VersionMeta != "" {
+	if VersionMeta != "" && VersionMeta != "stable" {
 		v += "-" + VersionMeta
 	}
 	return v
