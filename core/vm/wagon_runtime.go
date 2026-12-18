@@ -869,7 +869,7 @@ func checkWasmBuffer(ctx *VMContext, proc *exec.Process, offset, size uint32) {
 	limitWasmBuffer(ctx, size)
 }
 
-// wasmDeployPayer is the account charged for platon_deploy value.
+// wasmDeployPayer is the account charged for platon_deploy and platon_migrate value.
 // After Hawking that is the WASM contract itself; before Hawking it stays the caller.
 func wasmDeployPayer(ctx *VMContext) common.Address {
 	if wasmHawking(ctx) {
@@ -1634,7 +1634,8 @@ func MigrateInnerContract(proc *exec.Process, newAddr, val, valLen, callCost, ca
 	checkGas(ctx, gas)
 	gas = ctx.evm.callGasTemp
 
-	sender := ctx.contract.caller.Address()
+	payer := wasmDeployPayer(ctx)
+	constructorCaller := ctx.contract.caller.Address()
 	oldContract := ctx.contract.Address()
 
 	// check code of old contract
@@ -1643,8 +1644,8 @@ func MigrateInnerContract(proc *exec.Process, newAddr, val, valLen, callCost, ca
 		panic(ErrWASMOldContractCodeNotExists)
 	}
 
-	// check balance of sender
-	if !ctx.evm.Context.CanTransfer(ctx.evm.StateDB, sender, bValue) {
+	// check balance of payer
+	if !ctx.evm.Context.CanTransfer(ctx.evm.StateDB, payer, bValue) {
 		return -1
 	}
 
@@ -1667,11 +1668,11 @@ func MigrateInnerContract(proc *exec.Process, newAddr, val, valLen, callCost, ca
 	oldBalance := new(big.Int).Set(ctx.evm.StateDB.GetBalance(oldContract))
 
 	ctx.evm.Context.Transfer(ctx.evm.StateDB, oldContract, newContract, oldBalance)
-	// Under Hawking the full balance already includes any value paid by the
-	// migrating contract itself. Keep the historical transfers for replay.
+	// Under Hawking the migrating contract is the payer, so its full balance has
+	// already been moved to newContract. Keep the historical transfer for replay.
 	balance := oldBalance
-	if sender != oldContract || !wasmHawking(ctx) {
-		ctx.evm.Context.Transfer(ctx.evm.StateDB, sender, newContract, bValue)
+	if !wasmHawking(ctx) {
+		ctx.evm.Context.Transfer(ctx.evm.StateDB, payer, newContract, bValue)
 		balance = new(big.Int).Add(oldBalance, bValue)
 	}
 
@@ -1682,7 +1683,7 @@ func MigrateInnerContract(proc *exec.Process, newAddr, val, valLen, callCost, ca
 	ctx.evm.StateDB.Suicide(oldContract)
 
 	// init new contract context
-	contract := NewContract(AccountRef(sender), AccountRef(newContract), balance, gas)
+	contract := NewContract(AccountRef(constructorCaller), AccountRef(newContract), balance, gas)
 	contract.SetCallCode(&newContract, crypto.Keccak256Hash(input), input)
 	contract.DeployContract = true
 

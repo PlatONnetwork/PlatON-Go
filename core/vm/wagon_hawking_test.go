@@ -41,7 +41,7 @@ func TestWasmMigrationWithSnapshotsAtHawking(t *testing.T) {
 		wantCredit int64
 	}{
 		{name: "zero value", caller: external, wantCredit: 2 * params.LAT},
-		{name: "one LAT", caller: external, extra: params.LAT, wantCredit: 3 * params.LAT},
+		{name: "one LAT", caller: external, extra: params.LAT, wantCredit: 2 * params.LAT},
 		{name: "source as payer", caller: source, extra: params.LAT, wantCredit: 2 * params.LAT},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -120,44 +120,60 @@ func TestWasmMigrationWithSnapshotsAtHawking(t *testing.T) {
 	}
 }
 
-// Observe the value passed to the constructor independently of the destination
-// account balance. The constructor can also fail to exercise the snapshot path.
+// Observe the caller and value passed to the constructor independently of the
+// destination account balance. The constructor can also fail to exercise rollback.
 type migrationConstructor struct {
-	value *big.Int
-	err   error
+	caller common.Address
+	value  *big.Int
+	err    error
 }
 
 func (*migrationConstructor) CanRun([]byte) bool { return true }
 
 func (c *migrationConstructor) Run(contract *Contract, _ []byte, _ bool) ([]byte, error) {
+	c.caller = contract.Caller()
 	c.value = new(big.Int).Set(contract.Value())
 	return nil, c.err
 }
 
 func TestWasmMigrationAccounting(t *testing.T) {
 	const initial = 10
-	source, payer := common.Address{1}, common.Address{2}
+	const externalInitial = 20
+	source, external := common.Address{1}, common.Address{2}
+	unfunded := common.Address{3}
 	destination := crypto.CreateAddress(source, 1)
 	for _, test := range []struct {
-		name         string
-		caller       common.Address
-		value        int64
-		wantCredit   int64
-		legacy       bool
-		configFork   bool
-		clone        bool
-		insufficient bool
-		revert       bool
+		name                string
+		caller              common.Address
+		value               int64
+		wantCredit          int64
+		wantCaller          common.Address
+		wantExternalBalance int64
+		legacy              bool
+		configFork          bool
+		clone               bool
+		delegate            bool
+		insufficient        bool
+		revert              bool
 	}{
-		{name: "historical replay", legacy: true, caller: source, value: 3, wantCredit: 13},
-		{name: "governance activation", caller: source, value: 3, wantCredit: initial},
-		{name: "configured activation", configFork: true, caller: source, value: 3, wantCredit: initial},
-		{name: "clone", clone: true, caller: source, value: initial, wantCredit: initial},
-		{name: "zero value", caller: source, wantCredit: initial},
-		{name: "separate payer", caller: payer, value: 3, wantCredit: 13},
-		{name: "clone with separate payer", clone: true, caller: payer, value: 3, wantCredit: 13},
+		{name: "historical replay self", legacy: true, caller: source, value: 3, wantCredit: 13, wantCaller: source, wantExternalBalance: externalInitial},
+		{name: "historical replay external", legacy: true, caller: external, value: 3, wantCredit: 13, wantCaller: external, wantExternalBalance: externalInitial - 3},
+		{name: "governance activation", caller: source, value: 3, wantCredit: initial, wantCaller: source, wantExternalBalance: externalInitial},
+		{name: "configured activation", configFork: true, caller: source, value: 3, wantCredit: initial, wantCaller: source, wantExternalBalance: externalInitial},
+		{name: "clone", clone: true, caller: source, value: initial, wantCredit: initial, wantCaller: source, wantExternalBalance: externalInitial},
+		{name: "zero value", caller: source, wantCredit: initial, wantCaller: source, wantExternalBalance: externalInitial},
+		{name: "external caller zero value", configFork: true, caller: external, wantCredit: initial, wantCaller: external, wantExternalBalance: externalInitial},
+		{name: "clone external caller zero value", clone: true, caller: external, wantCredit: initial, wantCaller: external, wantExternalBalance: externalInitial},
+		{name: "external caller not charged", caller: external, value: 3, wantCredit: initial, wantCaller: external, wantExternalBalance: externalInitial},
+		{name: "clone external caller not charged", clone: true, caller: external, value: 3, wantCredit: initial, wantCaller: external, wantExternalBalance: externalInitial},
+		{name: "unfunded caller", caller: unfunded, value: initial, wantCredit: initial, wantCaller: unfunded, wantExternalBalance: externalInitial},
+		{name: "clone unfunded caller", clone: true, caller: unfunded, value: initial, wantCredit: initial, wantCaller: unfunded, wantExternalBalance: externalInitial},
+		{name: "delegatecall external caller not charged", caller: external, delegate: true, value: 3, wantCredit: initial, wantCaller: source, wantExternalBalance: externalInitial},
+		{name: "external caller checks source balance", caller: external, value: initial + 1, insufficient: true},
+		{name: "clone external caller checks source balance", clone: true, caller: external, value: initial + 1, insufficient: true},
 		{name: "insufficient balance", caller: source, value: initial + 1, insufficient: true},
 		{name: "constructor revert", caller: source, value: 3, revert: true},
+		{name: "constructor revert external caller", caller: external, value: 3, revert: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			disk := rawdb.NewMemoryDatabase()
@@ -177,7 +193,7 @@ func TestWasmMigrationAccounting(t *testing.T) {
 			db.SetNonce(source, 1)
 			db.SetCode(source, []byte{1})
 			db.SetBalance(source, big.NewInt(initial))
-			db.SetBalance(payer, big.NewInt(initial))
+			db.SetBalance(external, big.NewInt(externalInitial))
 			block := BlockContext{
 				BlockNumber: height,
 				CanTransfer: func(db StateDB, from common.Address, amount *big.Int) bool {
@@ -199,8 +215,14 @@ func TestWasmMigrationAccounting(t *testing.T) {
 			evm.interpreters = []Interpreter{constructor}
 			machine := newTestVM(evm)
 			machine.SetHostCtx(&VMContext{
-				evm:      evm,
-				contract: NewContract(AccountRef(test.caller), AccountRef(source), new(big.Int), 9_000_000),
+				evm: evm,
+				contract: func() *Contract {
+					if test.delegate {
+						parent := NewContract(AccountRef(test.caller), AccountRef(source), new(big.Int), 9_000_000)
+						return NewContract(parent, AccountRef(source), nil, 9_000_000).AsDelegate()
+					}
+					return NewContract(AccountRef(test.caller), AccountRef(source), new(big.Int), 9_000_000)
+				}(),
 				gasTable: config.GasTable(height),
 			})
 			proc := exec.NewProcess(machine)
@@ -226,17 +248,20 @@ func TestWasmMigrationAccounting(t *testing.T) {
 				require.False(t, db.HasSuicided(source))
 				require.False(t, db.Exist(destination))
 				require.Equal(t, big.NewInt(initial), db.GetBalance(source))
-				require.Equal(t, big.NewInt(initial), db.GetBalance(payer))
+				require.Equal(t, big.NewInt(externalInitial), db.GetBalance(external))
 				return
 			}
 			require.Zero(t, migrate())
 			require.True(t, db.HasSuicided(source))
 			require.Zero(t, db.GetBalance(source).Sign())
+			require.Equal(t, test.wantCaller, constructor.caller)
 			require.Equal(t, big.NewInt(test.wantCredit), constructor.value)
 			require.Equal(t, constructor.value, db.GetBalance(destination))
+			require.Equal(t, big.NewInt(test.wantExternalBalance), db.GetBalance(external))
+			require.Zero(t, db.GetBalance(unfunded).Sign())
 			if !test.legacy {
-				total := new(big.Int).Add(db.GetBalance(payer), db.GetBalance(destination))
-				require.Equal(t, big.NewInt(2*initial), total)
+				total := new(big.Int).Add(db.GetBalance(external), db.GetBalance(destination))
+				require.Equal(t, big.NewInt(initial+externalInitial), total)
 			}
 		})
 	}
